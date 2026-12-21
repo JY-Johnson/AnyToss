@@ -1,0 +1,41 @@
+buildscript {
+    repositories { google(); mavenCentral() }
+    dependencies { classpath 'com.android.tools.build:gradle:8.10.1' }
+}
+apply plugin: 'com.android.application'
+def licenseAssets=tasks.register('licenseAssets',Copy){
+    from '../LICENSE'
+    into layout.buildDirectory.dir('generated/licenseAssets')
+}
+def releaseInfo = new Properties()
+file('../core/src/main/resources/anytoss-version.properties').withInputStream { releaseInfo.load(it) }
+
+android {
+    namespace 'link.android'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'io.github.jyjohnson.anytoss'
+        minSdk 26
+        targetSdk 36
+        versionCode releaseInfo.build.toInteger()
+        versionName releaseInfo.version
+    }
+    buildTypes {
+        debug {
+            applicationIdSuffix '.debug'
+            versionNameSuffix '-debug'
+        }
+    }
+    sourceSets.main.assets.srcDir '../ui'
+    sourceSets.main.assets.srcDir '../third-party'
+    sourceSets.main.assets.srcDir layout.buildDirectory.dir('generated/licenseAssets')
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+tasks.named('preBuild').configure { dependsOn licenseAssets }
+dependencies {
+    implementation project(':core')
+    implementation 'androidx.core:core:1.15.0'
+}

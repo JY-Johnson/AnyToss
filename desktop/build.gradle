@@ -1,0 +1,26 @@
+plugins { id 'java' }
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+dependencies {
+    implementation project(':core')
+    testImplementation 'junit:junit:4.13.2'
+}
+jar {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    exclude 'META-INF/versions/**/module-info.class'
+    archiveFileName = 'AnyToss.jar'
+    manifest { attributes 'Main-Class': 'link.desktop.Main' }
+    from { configurations.runtimeClasspath.collect { zipTree(it) } }
+    dependsOn configurations.runtimeClasspath
+}
+test {
+    dependsOn jar
+    inputs.file(jar.archiveFile)
+    systemProperty 'cli', jar.archiveFile.get().asFile.absolutePath
+    useJUnit()
+    testLogging { events 'passed', 'skipped', 'failed' }
+    systemProperty 'large', project.hasProperty('large')
+}

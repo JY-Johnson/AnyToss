@@ -1,0 +1,4 @@
+<paths>
+    <cache-path name="capture" path="connection-code/" />
+    <cache-path name="updates" path="updates/" />
+</paths>

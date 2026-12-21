@@ -1,0 +1,9 @@
+rootProject.name = 'AnyToss'
+include ':core', ':desktop', ':android'
+
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}

@@ -1,0 +1,38 @@
+# Local device data and credentials
+/.local/
+/device-data/
+/test-artifacts/
+.env
+.env.*
+!.env.example
+local.properties
+*.jks
+*.keystore
+*.p12
+*.dpapi
+*.pem
+*.key
+/output/
+/docs/任务推演.html
+/docs/融合方案.md
+/docs/项目调研.md
+/docs/局域网互传.md
+/docs/双端设计.html
+/docs/设计方案.md
+*.apk
+*.aab
+adbkey
+adbkey.pub
+# Build output
+.gradle/
+target/
+node_modules/
+dist/
+build/
+/windows/bin/
+/windows/obj/
+# Local editor and OS files
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,290 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Security.Cryptography;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+namespace AnyToss;
+
+internal static class Program {
+    [STAThread]
+    static void Main(string[] args) {
+        ApplicationConfiguration.Initialize();
+        if(args is ["--apply-update",var id]&&int.TryParse(id,out var pid)){
+            PortableUpdate.Apply(pid);
+            return;
+        }
+        using var mutex = new Mutex(true, @"Local\AnyToss-Window" + (TossWindow.Checking ? "-check" : ""), out bool owner);
+        if (!owner) {
+            MessageBox.Show("随传已在运行，请从系统托盘打开。","AnyToss");
+            return;
+        }
+        Application.Run(new TossWindow());
+    }
+}
+
+sealed partial class TossWindow : Form {
+    internal static bool Checking {
+        get {
+#if DEBUG
+            return Environment.GetCommandLineArgs().Contains("--check-ui");
+#else
+            return false;
+#endif
+        }
+    }
+    const string Origin = "https://anytoss.invalid/";
+    static readonly string Root = AppContext.BaseDirectory;
+    readonly string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AnyToss");
+    readonly string inbox = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AnyToss", "Inbox");
+    readonly WebView2 view = new() { Dock=DockStyle.Fill };
+    readonly NotifyIcon tray = new();
+    readonly Process engine = new();
+    string[] selected = [];
+    string? selectedFolder;
+    bool running, closing, started, installing;
+
+    public TossWindow() {
+        if(Checking) {
+            data = Path.Combine(Path.GetTempPath(), "anytoss-check-" + Guid.NewGuid().ToString("N"));
+            inbox = Path.Combine(data, "Inbox");
+            ShowInTaskbar = false;
+            Opacity = 0;
+        }
+        Text = "AnyToss · 随传";
+        StartPosition = FormStartPosition.CenterScreen;
+        MinimumSize = new Size(410,540);
+        ClientSize = new Size(996,750);
+        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        Controls.Add(view);
+        tray.Icon = Icon;
+        tray.Text = Text;
+        tray.ContextMenuStrip = new ContextMenuStrip();
+        tray.ContextMenuStrip.Items.Add("打开随传",null,(_,_)=>Restore());
+        tray.ContextMenuStrip.Items.Add("打开收件箱",null,(_,_)=>Inbox());
+        tray.ContextMenuStrip.Items.Add("退出",null,(_,_)=>Close());
+        tray.DoubleClick += (_,_)=>Restore();
+        tray.BalloonTipClicked += (_,_)=>Restore();
+        tray.Visible = !Checking;
+        Resize += (_,_)=> { if(WindowState==FormWindowState.Minimized) Hide(); };
+        Shown += async (_,_)=>{
+            try {
+                await Init();
+#if DEBUG
+                if(Checking) await CheckUi();
+#endif
+            } catch(Exception e){
+                if(Checking){
+                    File.WriteAllText(Path.Combine(Root,"ui-error.txt"),e.ToString());
+                    Environment.ExitCode=1;
+                } else MessageBox.Show("启动失败，检查 WebView2 与运行环境。\n"+e.Message, Text);
+                Close();
+            }
+        };
+    }
+
+    void Restore(){ Show();WindowState=FormWindowState.Normal;Activate(); }
+    void Inbox(){ Directory.CreateDirectory(inbox);Process.Start(new ProcessStartInfo(inbox){UseShellExecute=true}); }
+
+    string Password(){
+        string file=Path.Combine(data,"identity.bin");
+        if(!File.Exists(file)){
+            byte[] bytes=RandomNumberGenerator.GetBytes(32);
+            File.WriteAllBytes(file,ProtectedData.Protect(bytes,null,DataProtectionScope.CurrentUser));
+        }
+        return Convert.ToHexString(ProtectedData.Unprotect(File.ReadAllBytes(file),null,DataProtectionScope.CurrentUser));
+    }
+
+    // Only rank addresses already offered by the transport. No network probes.
+    static Dictionary<string,object> AdapterHints(){
+        var hints=new Dictionary<string,object>();
+        try{
+            foreach(var nic in NetworkInterface.GetAllNetworkInterfaces()){
+                if(nic.OperationalStatus!=OperationalStatus.Up)continue;
+                var info=nic.GetIPProperties();
+                bool gateway=info.GatewayAddresses.Any(g=>g.Address.AddressFamily==AddressFamily.InterNetwork);
+                int rank=(nic.NetworkInterfaceType,gateway) switch {
+                    (NetworkInterfaceType.Wireless80211,true)=>0,
+                    (NetworkInterfaceType.Ethernet,true)=>1,
+                    _=>2
+                };
+                foreach(var unicast in info.UnicastAddresses)
+                    if(unicast.Address.AddressFamily==AddressFamily.InterNetwork)
+                        hints.TryAdd(unicast.Address.ToString(),new{label=nic.Name,rank});
+            }
+        }catch(NetworkInformationException){ /* Keep Java's address order if unavailable. */ }
+        return hints;
+    }
+
+    async Task Init(){
+        Directory.CreateDirectory(data);
+        var env=await CoreWebView2Environment.CreateAsync(null,Path.Combine(data,"WebView"));
+        await view.EnsureCoreWebView2Async(env);
+        var core=view.CoreWebView2;
+        core.Settings.AreDefaultContextMenusEnabled=false;
+        core.Settings.AreDevToolsEnabled=false;
+        core.Settings.AreBrowserAcceleratorKeysEnabled=false;
+        core.Settings.AreHostObjectsAllowed=false;
+        core.Settings.IsPasswordAutosaveEnabled=false;
+        core.Settings.IsGeneralAutofillEnabled=false;
+        core.SetVirtualHostNameToFolderMapping("anytoss.invalid",Path.Combine(Root,"ui"),CoreWebView2HostResourceAccessKind.DenyCors);
+        core.NavigationStarting+=(_,e)=>{e.Cancel=e.Uri!=Origin+"index.html" || (running && core.Source==e.Uri);};
+        core.NewWindowRequested+=(_,e)=>e.Handled=true;
+        core.PermissionRequested+=(_,e)=>e.State=CoreWebView2PermissionState.Deny;
+        core.WebMessageReceived+=Message;
+        string java=Path.Combine(Root,"runtime","bin","java.exe");
+        if(!File.Exists(java)) java=Path.Combine(Environment.GetEnvironmentVariable("JAVA_HOME")??"", "bin","java.exe");
+        engine.StartInfo=new ProcessStartInfo{
+            FileName=java, WorkingDirectory=Root, UseShellExecute=false, CreateNoWindow=true,
+            RedirectStandardError=true,RedirectStandardOutput=true,RedirectStandardInput=true,
+            StandardOutputEncoding=Encoding.UTF8, StandardInputEncoding=new UTF8Encoding(false),
+            ArgumentList={"-jar","AnyToss.jar","--window"}
+        };
+        engine.OutputDataReceived+=(_,e)=>{
+            if(e.Data is not string line||closing)return;
+            Post(()=>{
+                using var parsed=JsonDocument.Parse(line);
+                string? kind=parsed.RootElement.GetProperty("kind").GetString();
+                if(kind=="installWindows"){
+                    Install(parsed.RootElement.GetProperty("version").GetString()!,
+                            parsed.RootElement.GetProperty("sha256").GetString()!);
+                    return;
+                }
+                if(kind=="init"){
+                    Emit(new{kind="adapters",hints=AdapterHints()});
+                }
+                if(kind=="result"&&parsed.RootElement.GetProperty("state").GetString()=="DELIVERED"){
+                    if(selectedFolder!=null)selectedFolder=null;
+                    else if(selected.Length>0)selected=selected[1..];
+                }
+                if(kind=="idle")running=false;
+                if(kind=="offer"&&!Visible)tray.ShowBalloonTip(4000,"AnyToss","收到文件请求，请打开随传确认。",ToolTipIcon.Info);
+                core.PostWebMessageAsJson(line);
+            });
+        };
+        engine.Exited+=(_,_)=>Post(()=>{
+            running=false;
+            Emit(new{kind="error",text="传输服务已停止，请重新启动随传"});
+            Emit(new{kind="idle"});
+        });
+        engine.EnableRaisingEvents=true;
+        engine.Start();
+        started=true;
+        engine.BeginOutputReadLine();
+        engine.BeginErrorReadLine();
+        Write(new{data,inbox,password=Password(),name=Environment.MachineName});
+        core.Navigate(Origin+"index.html");
+    }
+
+    void Post(Action action){
+        if(closing||!IsHandleCreated)return;
+        try { BeginInvoke(()=>{if(!closing)action();}); } catch(InvalidOperationException) {}
+    }
+    void Write(object msg) => engine.StandardInput.WriteLine(JsonSerializer.Serialize(msg));
+    void Emit(object msg) => view.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(msg));
+    void Choose(string[] paths){
+        if(running||installing)return;
+        if(paths.Length>100||paths.Any(p=>!File.Exists(p))){
+            Emit(new{kind="notice",text="请一次选择 1 至 100 个普通文件"});return;
+        }
+        selectedFolder=null;
+        selected=paths;
+        Emit(new{kind="chosen",names=paths.Select(Path.GetFileName).ToArray()});
+    }
+    void Message(object? sender, CoreWebView2WebMessageReceivedEventArgs e){
+        if(e.Source!=Origin+"index.html")return;
+        try{
+            using var doc=JsonDocument.Parse(e.WebMessageAsJson);
+            var m=doc.RootElement;
+            string? cmd=m.GetProperty("cmd").GetString();
+            if(installing)return;
+#if DEBUG
+            if(Checking&&cmd=="updateCheck")return;
+#endif
+            switch(cmd){
+                case "updateStatus":case "updateDownload":case "updateCheck":case "updateInstall":
+                    if(cmd=="updateInstall"&&(running||selected.Length!=0||selectedFolder!=null)){
+                        Emit(new{kind="notice",text="请先完成传输或移除待发文件"});return;
+                    }
+                    Write(new{cmd,autoDownload=m.TryGetProperty("autoDownload",out var auto)&&auto.ValueKind==JsonValueKind.True});
+                    break;
+                case "codeImage":
+                    if(running)break;
+                    using(var picker=new OpenFileDialog{Title="随传 · 读取连接码",Filter="二维码图片|*.png;*.jpg;*.jpeg"}){
+                        if(picker.ShowDialog(this)==DialogResult.OK)Write(new{cmd,path=picker.FileName});
+                    }
+                    break;
+                case "folder":
+                    if(running)break;
+                    using(var picker=new FolderBrowserDialog{Description="选择要打包成 ZIP 的文件夹",UseDescriptionForTitle=true}){
+                        if(picker.ShowDialog(this)==DialogResult.OK){
+                            string name=Path.GetFileName(picker.SelectedPath);
+                            if(string.IsNullOrEmpty(name)){Emit(new{kind="notice",text="请选择子目录"});break;}
+                            selectedFolder=picker.SelectedPath;
+                            selected=[];
+                            Emit(new{kind="chosen",names=new[]{name+".zip"},folder=true});
+                        }
+                    }
+                    break;
+                case "pick":
+                    using(var picker=new OpenFileDialog{Title="随传 · 选择本地文件",Multiselect=true}){
+                        if(picker.ShowDialog(this)==DialogResult.OK)Choose(picker.FileNames);
+                    }
+                    break;
+                case "drop":
+                    Choose(e.AdditionalObjects.OfType<CoreWebView2File>().Select(f=>f.Path).ToArray());break;
+                case "clear":Choose([]);break;
+                case "inbox":Inbox();break;
+                case "appearance":break;
+                case "send":
+                    if(running)return;
+                    running=true;
+                    Write(new{cmd,host=m.GetProperty("host").GetString(),pin=m.GetProperty("pin").GetString(),files=selected,folder=selectedFolder});
+                    break;
+                case "receive":
+                    if(running)return;
+                    running=true;
+                    Write(new{cmd,host=m.GetProperty("host").GetString(),advertise=m.GetProperty("advertise").GetBoolean()});
+                    break;
+                case "answer":Write(new{cmd,id=m.GetProperty("id").GetString(),accept=m.GetProperty("accept").GetBoolean()});break;
+                case "init":case "scan":case "stopScan":case "cancel":Write(new{cmd});break;
+            }
+        }catch(Exception ex){
+            Emit(new{kind="notice",text="操作失败 · "+ex.Message});
+            if(engine.HasExited)Emit(new{kind="idle"});
+        }
+    }
+
+    async void Install(string version,string hash){
+        if(installing||running||closing||selected.Length!=0||selectedFolder!=null)return;
+        installing=true;
+        try {
+            await Task.Run(()=>PortableUpdate.Prepare(data,version,hash));
+            installing=false;
+            Close();
+        }catch(Exception ex){
+            installing=false;
+            Emit(new{kind="notice",text="未能应用更新，请检查目录写入权限或手动解压新版。"+ex.Message});
+        }
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e){
+        if(installing&&e.CloseReason==CloseReason.UserClosing){e.Cancel=true;return;}
+        if(!Checking && running && e.CloseReason==CloseReason.UserClosing &&
+            MessageBox.Show("退出会停止正在进行的任务。若要继续，请最小化到托盘。仍要退出吗？",
+                Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes){
+            e.Cancel=true;return;
+        }
+        closing=true;
+        tray.Visible=false;tray.Dispose();
+        if(started&&!engine.HasExited){
+            engine.StandardInput.Close();
+            if(!engine.WaitForExit(2500))engine.Kill(true);
+        }
+        engine.Dispose();
+        base.OnFormClosing(e);
+    }
+}

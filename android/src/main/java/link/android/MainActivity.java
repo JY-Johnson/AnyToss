@@ -1,0 +1,428 @@
+package link.android;
+
+import android.annotation.SuppressLint;
+import android.app.*;
+import android.content.*;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.*;
+import android.provider.OpenableColumns;
+import android.provider.DocumentsContract;
+import android.content.res.Configuration;
+import android.view.*;
+import android.webkit.*;
+import android.widget.*;
+import com.google.gson.*;
+import link.core.*;
+import java.io.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+/** Only the bundled UI is allowed to call the document and transport bridge. */
+public final class MainActivity extends Activity {
+    private static final int PICK=1, EXPORT=2, FOLDER=3, PHOTO=4, CODE_IMAGE=5;
+    private File capture;
+    private static final String ORIGIN="https://anytoss.invalid/";
+    private final ExecutorService io=Executors.newSingleThreadExecutor();
+    private final List<Transfer.Item> files=new ArrayList<>();
+    private WebView web;
+    private Client client;
+    private Updates updates;
+    private Path inbox, exporting;
+    private boolean ready, busy, foreground;
+    private final List<String> beforeReady=new ArrayList<>();
+    private Intent shared;
+    private Uri folder;
+    private String archiveName;
+
+    @SuppressLint("SetJavaScriptEnabled")
+    @Override protected void onCreate(Bundle state){
+        super.onCreate(state);
+        if(state!=null&&state.getString("capture")!=null)
+            capture=new File(new File(getCacheDir(),"connection-code"),new File(state.getString("capture")).getName());
+        inbox=getFilesDir().toPath().resolve("Inbox");
+        shared=getIntent();
+        client=new Client(()->new ReceiverKey().create(),inbox,Build.MODEL,
+                json->runOnUiThread(()->emit(json)));
+        updates=Updates.create(getCacheDir().toPath(),true,client,this::installUpdate);
+        web=new WebView(this);
+        FrameLayout root=new FrameLayout(this);
+        root.addView(web);
+        setContentView(root);
+        root.setOnApplyWindowInsetsListener((v,insets)->{
+            if(Build.VERSION.SDK_INT>=30){
+                android.graphics.Insets bars=insets.getInsets(
+                        WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout()|WindowInsets.Type.ime());
+                v.setPadding(bars.left,bars.top,bars.right,bars.bottom);
+            }else{
+                v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());
+            }
+            // The parent has already reserved the space. Do not apply it again in WebView.
+            return Build.VERSION.SDK_INT>=30 ? WindowInsets.CONSUMED : insets.consumeSystemWindowInsets();
+        });
+        WebSettings settings=web.getSettings();
+        settings.setAllowContentAccess(false);
+        settings.setAllowFileAccess(false);
+        settings.setDomStorageEnabled(true);
+        settings.setJavaScriptEnabled(true);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        web.setWebViewClient(new WebViewClient(){
+            @Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest request){return true;}
+            @Override public WebResourceResponse shouldInterceptRequest(WebView view,WebResourceRequest req){
+                String url=req.getUrl().toString();
+                if(url.startsWith(ORIGIN)){
+                    String asset=url.substring(ORIGIN.length());
+                    String mime=switch(asset){
+                        case "index.html" -> "text/html";
+                        case "styles.css" -> "text/css";
+                        case "app.js","art.js" -> "application/javascript";
+                        default -> null;
+                    };
+                    if(mime!=null) try{
+                        return new WebResourceResponse(mime,"UTF-8",getAssets().open(asset));
+                    }catch(IOException ignored){}
+                }
+                return new WebResourceResponse("text/plain","UTF-8",new ByteArrayInputStream(new byte[0]));
+            }
+        });
+        web.addJavascriptInterface(new Bridge(),"AnyTossHost");
+        web.loadUrl(ORIGIN+"index.html");
+        if(Build.VERSION.SDK_INT>=33){
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,this::handleBack);
+        }
+    }
+
+    public final class Bridge {
+        @JavascriptInterface public void post(String data){
+            if(data.length()>4096)return;
+            runOnUiThread(()->{
+                if(isDestroyed()||! (ORIGIN+"index.html").equals(web.getUrl()))return;
+                try { command(JsonParser.parseString(data).getAsJsonObject()); }
+                catch(Exception e){ client.event("notice","text","操作不可用，请重试"); }
+            });
+        }
+    }
+
+    private void emit(String json){
+        if(isDestroyed())return;
+        if(!ready){beforeReady.add(json);return;}
+        JsonObject event=JsonParser.parseString(json).getAsJsonObject();
+        String kind=event.get("kind").getAsString();
+        if(kind.equals("result")&&"DELIVERED".equals(event.get("state").getAsString())){
+            if(folder!=null)folder=null;
+            else if(!files.isEmpty())files.remove(0);
+        }
+        if(kind.equals("idle")){
+            busy=false;
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+        web.evaluateJavascript("window.onHost("+json+")",null);
+    }
+
+    private void command(JsonObject m) {
+        String cmd=m.get("cmd").getAsString();
+        switch(cmd){
+            case "updateStatus","updateCheck","updateDownload","updateInstall" -> {
+                if(cmd.equals("updateInstall")&&(busy||!foreground||!files.isEmpty()||folder!=null)){
+                    client.event("notice","text","请先完成传输或移除待发文件");return;
+                }
+                updates.handle(m);
+            }
+            case "init" -> {
+                ready=true;
+                systemTheme(getResources().getConfiguration());
+                client.init();
+                for(String event:beforeReady)emit(event);
+                beforeReady.clear();
+                if(shared!=null){acceptShare(shared);shared=null;}
+            }
+            case "appearance" -> {
+                boolean night=m.get("dark").getAsBoolean();
+                int flags=night?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                getWindow().getDecorView().setSystemUiVisibility(flags);
+                getWindow().getDecorView().setBackgroundColor(night?0xff18191e:0xfffafafa);
+            }
+            case "pick" -> {
+                if(!busy) startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                        .putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).putExtra(Intent.EXTRA_LOCAL_ONLY,true),PICK);
+            }
+            case "photo","codeImage" -> {if(!busy)openCode(cmd.equals("photo"));}
+            case "folder" -> {
+                if(!busy)startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                        .putExtra(Intent.EXTRA_LOCAL_ONLY,true), FOLDER);
+            }
+            case "clear" -> { if(!busy){files.clear();folder=null;publishFiles();} }
+            case "inbox" -> {if(!busy)showInbox();}
+            case "send","receive" -> {
+                if(busy||!foreground){client.event("idle");return;}
+                busy=true;
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                if(cmd.equals("send")&&folder!=null){
+                    client.sendFolder(m.get("host").getAsString(),m.get("pin").getAsString(),
+                            archiveName,tree(folder,DocumentsContract.getTreeDocumentId(folder)),getCacheDir().toPath());
+                }else client.handle(m,files);
+            }
+            case "scan" -> {if(foreground)client.scan();}
+            default -> client.handle(m,files);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void installUpdate(Path apk,Updates.Asset asset) throws IOException {
+        android.content.pm.PackageManager pm=getPackageManager();
+        var next=pm.getPackageArchiveInfo(apk.toString(),android.content.pm.PackageManager.GET_SIGNATURES);
+        try{
+            var current=pm.getPackageInfo(getPackageName(),android.content.pm.PackageManager.GET_SIGNATURES);
+            if(next==null||!getPackageName().equals(next.packageName)||next.versionCode!=asset.build()
+                    ||!asset.version().equals(next.versionName)||next.versionCode<=current.versionCode
+                    ||current.signatures==null||current.signatures.length!=1||!Arrays.equals(current.signatures,next.signatures))
+                throw new IOException("安装包与当前应用不匹配");
+        }catch(android.content.pm.PackageManager.NameNotFoundException e){throw new IOException(e);}
+        runOnUiThread(()->{
+            if(isDestroyed()||!foreground||busy||!files.isEmpty()||folder!=null)return;
+            try{
+                if(!pm.canRequestPackageInstalls()){
+                    new AlertDialog.Builder(this).setTitle("允许安装随传更新")
+                        .setMessage("请在系统设置中允许随传安装应用，然后返回并再次点「安装更新」。")
+                        .setNegativeButton("取消",null).setPositiveButton("打开设置",(d,i)->{
+                            try{startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:"+getPackageName())));}
+                            catch(ActivityNotFoundException e){client.event("notice","text","请在系统设置中检查安装权限");}
+                        }).show();
+                    return;
+                }
+                Uri uri=androidx.core.content.FileProvider.getUriForFile(this,getPackageName()+".capture",apk.toFile());
+                startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(uri,"application/vnd.android.package-archive")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+            }catch(RuntimeException e){client.event("notice","text","无法打开系统安装器，请检查系统设置");}
+        });
+    }
+
+    private void publishFiles(){
+        List<String> names=new ArrayList<>();
+        for(Transfer.Item file:files)names.add(file.name());
+        client.event("chosen","names",names);
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state){
+        super.onSaveInstanceState(state);
+        if(capture!=null)state.putString("capture",capture.getName());
+    }
+
+    private void openCode(boolean camera){
+        try{
+            if(camera){
+                capture=CodePhoto.create(this);
+                Uri output=CodePhoto.uri(this,capture);
+                Intent intent=new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                        .putExtra(android.provider.MediaStore.EXTRA_OUTPUT,output)
+                        .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION|Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                intent.setClipData(ClipData.newRawUri("capture",output));
+                startActivityForResult(intent,PHOTO);
+            }else{
+                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
+                        .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_LOCAL_ONLY,true),CODE_IMAGE);
+            }
+        }catch(IOException|RuntimeException e){
+            discard(capture);capture=null;
+            client.event("notice","text","无法打开相机或图片，请使用手动连接");
+        }
+    }
+
+    private void discard(File file){
+        if(file==null)return;
+        try{Files.deleteIfExists(file.toPath());}
+        catch(IOException e){client.event("notice","text","临时照片未清理，请清理应用缓存");}
+    }
+
+    private void readCode(int request,int result,Intent data){
+        File photo=capture;
+        capture=null;
+        if(result!=RESULT_OK){discard(photo);return;}
+        client.event("picking");
+        io.execute(()->{
+            try{
+                Uri uri=request==PHOTO?CodePhoto.uri(this,photo):data.getData();
+                Nearby.Peer peer=CodePhoto.read(this,uri);
+                client.event("codePeer","host",peer.host(),"label",peer.label(),"fingerprint",peer.fingerprint());
+            }catch(IOException|RuntimeException e){
+                client.event("notice","text","未识别到随传连接码，请拍完整二维码或手动连接");
+            }finally{discard(photo);client.event("picked");}
+        });
+    }
+
+    private void select(List<Uri> uris){
+        if(uris.isEmpty()||uris.size()>Transfer.MAX_ITEMS){
+            client.event("notice","text","请选择 1 至 100 项本地文件");return;
+        }
+        client.event("picking");
+        io.execute(()->{
+            try{
+                List<Transfer.Item> next=new ArrayList<>();
+                for(Uri uri:uris){
+                    if(uri==null||!"content".equals(uri.getScheme()))throw new IOException();
+                    String name;
+                    try(Cursor cursor=getContentResolver().query(uri,
+                            new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){
+                        if(cursor==null||!cursor.moveToFirst()||cursor.isNull(0))throw new IOException();
+                        name=cursor.getString(0);
+                    }
+                    next.add(new Transfer.Item(name,()->{
+                        InputStream stream=getContentResolver().openInputStream(uri);
+                        if(stream==null)throw new IOException("不能打开文件，请重新选择");
+                        return stream;
+                    }));
+                }
+                runOnUiThread(()->{
+                    if(!busy&&!isDestroyed()){folder=null;files.clear();files.addAll(next);publishFiles();}
+                });
+            }catch(IOException|RuntimeException e){
+                client.event("notice","text","无法读取所选文件，请重新选择");
+            } finally {client.event("picked");}
+        });
+    }
+
+    private FolderArchive.Directory tree(Uri root,String id) {
+        return visitor->{
+            Uri uri=DocumentsContract.buildChildDocumentsUriUsingTree(root,id);
+            try(Cursor rows=getContentResolver().query(uri,new String[]{
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,OpenableColumns.DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE},null,null,null)){
+                if(rows==null)throw new IOException("无法读取所选文件夹");
+                while(rows.moveToNext()){
+                    String child=rows.getString(0),name=rows.getString(1);
+                    if(DocumentsContract.Document.MIME_TYPE_DIR.equals(rows.getString(2)))
+                        visitor.entry(name,tree(root,child),null);
+                    else visitor.entry(name,null,()->getContentResolver().openInputStream(
+                            DocumentsContract.buildDocumentUriUsingTree(root,child)));
+                }
+            }
+        };
+    }
+
+    private void selectFolder(Uri uri){
+        client.event("picking");
+        io.execute(()->{
+            try{
+                Uri doc=DocumentsContract.buildDocumentUriUsingTree(uri,DocumentsContract.getTreeDocumentId(uri));
+                try(Cursor c=getContentResolver().query(doc,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){
+                    if(c==null||!c.moveToFirst()||c.isNull(0))throw new IOException();
+                    String name=c.getString(0)+".zip";
+                    runOnUiThread(()->{
+                        if(isDestroyed()||busy)return;
+                        files.clear();folder=uri;archiveName=name;
+                        client.event("chosen","names",Collections.singletonList(name),"folder",true);
+                    });
+                }
+            }catch(Exception e){client.event("notice","text","无法读取文件夹，请重新选择");}
+            finally{client.event("picked");}
+        });
+    }
+
+    private static List<Uri> documents(Intent data){
+        List<Uri> list=new ArrayList<>();
+        ClipData clip=data.getClipData();
+        if(clip!=null){
+            if(clip.getItemCount()>Transfer.MAX_ITEMS)return Collections.emptyList();
+            for(int i=0;i<clip.getItemCount();i++)
+                list.add(clip.getItemAt(i).getUri());
+        }else if(Intent.ACTION_SEND_MULTIPLE.equals(data.getAction())){
+            ArrayList<Uri> streams=data.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            if(streams!=null&&streams.size()<=Transfer.MAX_ITEMS)list.addAll(streams);
+        }else{
+            Uri uri=data.getData();
+            if(uri==null)uri=data.getParcelableExtra(Intent.EXTRA_STREAM);
+            if(uri!=null)list.add(uri);
+        }
+        return list;
+    }
+
+    private void acceptShare(Intent intent){
+        if(!Intent.ACTION_SEND.equals(intent.getAction())&&!Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction()))return;
+        if(busy){client.event("notice","text","请等当前任务结束后再分享");return;}
+        try {select(documents(intent));}
+        catch(RuntimeException e){client.event("notice","text","请分享本地照片或文件");}
+    }
+
+    @Override protected void onNewIntent(Intent intent){
+        super.onNewIntent(intent);
+        if(ready)acceptShare(intent);else shared=intent;
+    }
+
+    @Override protected void onActivityResult(int request,int result,Intent data){
+        super.onActivityResult(request,result,data);
+        if(request==PHOTO||request==CODE_IMAGE){readCode(request,result,data);return;}
+        if(result!=RESULT_OK||data==null)return;
+        if(request==PICK){select(documents(data));return;}
+        if(request==FOLDER&&data.getData()!=null){selectFolder(data.getData());return;}
+        if(request!=EXPORT||exporting==null||data.getData()==null)return;
+        Uri dest=data.getData();
+        Path file=exporting;
+        exporting=null;
+        if(!"content".equals(dest.getScheme()))return;
+        client.event("notice","text","正在导出，请保持前台");
+        io.execute(()->{
+            try{
+                try(OutputStream stream=getContentResolver().openOutputStream(dest,"wt")){
+                    if(stream==null)throw new IOException();
+                    Files.copy(file,stream);
+                }
+                client.event("notice","text","已导出 "+file.getFileName());
+            }catch(IOException|RuntimeException e){client.event("notice","text","导出失败，收件箱原件已保留");}
+        });
+    }
+
+    private void showInbox(){
+        File[] list=inbox.toFile().listFiles(f->f.isFile()&&!f.getName().startsWith("."));
+        if(list==null||list.length==0){client.event("notice","text","收件箱为空");return;}
+        Arrays.sort(list,Comparator.comparingLong(File::lastModified).reversed());
+        String[] names=new String[list.length];
+        for(int i=0;i<names.length;i++)names[i]=list[i].getName();
+        new AlertDialog.Builder(this).setTitle("选择要导出的文件")
+                .setItems(names,(d,i)->{
+                    exporting=list[i].toPath();
+                    startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                            .addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
+                            .putExtra(Intent.EXTRA_LOCAL_ONLY,true).putExtra(Intent.EXTRA_TITLE,names[i]),EXPORT);
+                }).show();
+    }
+
+    @Override public void onBackPressed(){
+        handleBack();
+    }
+
+    private void handleBack(){
+        if(!ready){finish();return;}
+        web.evaluateJavascript("window.appBack()",result->{
+            if(!"true".equals(result))finish();
+        });
+    }
+
+    @Override protected void onStart(){super.onStart();foreground=true;}
+    private void systemTheme(Configuration config){
+        client.event("systemTheme","dark",(config.uiMode&Configuration.UI_MODE_NIGHT_MASK)==Configuration.UI_MODE_NIGHT_YES);
+    }
+    @Override public void onConfigurationChanged(Configuration config){
+        super.onConfigurationChanged(config);
+        if(ready)systemTheme(config);
+    }
+    @Override protected void onStop(){
+        foreground=false;
+        if(ready)client.event("scanned");
+        if(!isChangingConfigurations())client.cancel();
+        super.onStop();
+    }
+    @Override protected void onDestroy(){
+        ready=false;
+        updates.close();
+        client.close();
+        io.shutdownNow();
+        web.destroy();
+        super.onDestroy();
+    }
+}

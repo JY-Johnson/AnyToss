@@ -1,0 +1,16 @@
+AnyToss · 随传
+Source code under MPL-2.0: https://github.com/JY-Johnson/AnyToss
+Choose the source tag matching the installed version.
+
+Third-party notices
+
+The following dependencies are distributed under the Apache License, Version 2.0.
+See Apache-2.0.txt for the license terms.
+
+Gson, Copyright Google Inc. https://github.com/google/gson
+Error Prone annotations, Copyright Google Inc. https://github.com/google/error-prone
+ZXing Core, Copyright ZXing authors https://github.com/zxing/zxing
+AndroidX, Copyright The Android Open Source Project https://developer.android.com/jetpack/androidx
+Kotlin standard library, Copyright JetBrains s.r.o. https://github.com/JetBrains/kotlin
+
+The Windows distribution contains additional runtime licenses in licenses/ and runtime/legal/.
