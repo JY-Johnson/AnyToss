@@ -31,7 +31,8 @@ public final class MainActivity extends Activity {
     private AndroidOptions options;
     private Updates updates;
     private Path inbox, exporting;
-    private boolean ready, busy, foreground, ongoing;
+    private boolean ready, busy, foreground, ongoing, liveActive;
+    private ClipboardManager.OnPrimaryClipChangedListener clipListener;
     private final List<String> beforeReady=new ArrayList<>();
     private Intent shared;
     private Uri folder;
@@ -124,7 +125,34 @@ public final class MainActivity extends Activity {
             if(("SAVED".equals(state)||"SAVED_ACK_FAILED".equals(state))&&event.has("file")&&!event.get("file").isJsonNull())
                 options.export(event.get("file").getAsString());
         }
+        if(kind.equals("liveConnected")){
+            liveActive=true;
+            sendBatteryStatus();
+            NotificationShare.setLiveForwarder(msg->client.sendLive(msg),getSharedPreferences("android-options",Context.MODE_PRIVATE));
+            attachClipboardWatcher();
+        }
+        if(kind.equals("liveDisconnected")){
+            liveActive=false;
+            NotificationShare.setLiveForwarder(null,null);
+            detachClipboardWatcher();
+        }
+        if(kind.equals("liveClipboard")&&event.has("text")){
+            String text=event.get("text").getAsString();
+            if(foreground&&hasWindowFocus()&&!text.isEmpty()&&text.length()<=65536){
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("AnyToss",text));
+            }
+        }
+        if(kind.equals("liveNotificationAction")&&event.has("data")){
+            JsonObject d=event.getAsJsonObject("data");
+            String key=d.has("key")?d.get("key").getAsString():"";
+            String action=d.has("action")?d.get("action").getAsString():"";
+            String reply=d.has("text")&&!d.get("text").isJsonNull()?d.get("text").getAsString():"";
+            NotificationShare.handleRemoteAction(this,key,action,reply);
+        }
         if(kind.equals("idle")){
+            liveActive=false;
+            NotificationShare.setLiveForwarder(null,null);
+            detachClipboardWatcher();
             TransferService.end(this,client);
             ongoing=false;
             busy=false;
@@ -194,7 +222,15 @@ public final class MainActivity extends Activity {
                 getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("AnyToss",value));
                 if(Build.VERSION.SDK_INT<33)client.event("notice","text","已复制到剪贴板");
             }
-            case "send","sendText","sendMany","receive","pair","collab","relaySend","relayReceive" -> {
+            case "openUrl" -> {
+                String url=m.get("url").getAsString();
+                if(url.startsWith("https://")||url.startsWith("http://")){
+                    try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url)));}
+                    catch(RuntimeException e){client.event("notice","text","无法打开链接");}
+                }
+            }
+            case "liveSend" -> client.handle(m,files);
+            case "send","sendText","sendMany","receive","pair","collab","relaySend","relaySendText","relayCollab","relayReceive","liveConnect" -> {
                 if(busy){client.event("notice","text","请先完成当前任务");return;}
                 if(!foreground){client.event("idle");return;}
                 if(("sendMany".equals(cmd)||"relaySend".equals(cmd))&&folder!=null){
@@ -488,8 +524,56 @@ public final class MainActivity extends Activity {
         if(!isChangingConfigurations()&&!ongoing)client.cancel();
         super.onStop();
     }
+    private void sendBatteryStatus(){
+        Intent battery=registerReceiver(null,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        int level=-1;boolean charging=false;
+        if(battery!=null){
+            int cur=battery.getIntExtra(BatteryManager.EXTRA_LEVEL,-1);
+            int scale=battery.getIntExtra(BatteryManager.EXTRA_SCALE,100);
+            if(cur>=0&&scale>0)level=(int)Math.round(100.0*cur/scale);
+            int st=battery.getIntExtra(BatteryManager.EXTRA_STATUS,-1);
+            charging=st==BatteryManager.BATTERY_STATUS_CHARGING||st==BatteryManager.BATTERY_STATUS_FULL;
+        }
+        JsonObject status=new JsonObject();
+        status.addProperty("type","status");
+        status.addProperty("battery",level);
+        status.addProperty("charging",charging);
+        status.addProperty("platform","android");
+        status.addProperty("name",Build.MODEL);
+        client.sendLive(status);
+    }
+
+    private void attachClipboardWatcher(){
+        detachClipboardWatcher();
+        ClipboardManager cm=getSystemService(ClipboardManager.class);
+        if(cm==null)return;
+        clipListener=()->{
+            if(!liveActive||!foreground||!hasWindowFocus())return;
+            ClipData clip=cm.getPrimaryClip();
+            if(clip==null||clip.getItemCount()==0)return;
+            CharSequence text=clip.getItemAt(0).getText();
+            if(text==null||text.length()==0||text.length()>65536)return;
+            JsonObject msg=new JsonObject();
+            msg.addProperty("type","clipboard");
+            msg.addProperty("text",text.toString());
+            client.sendLive(msg);
+        };
+        cm.addPrimaryClipChangedListener(clipListener);
+    }
+
+    private void detachClipboardWatcher(){
+        if(clipListener!=null){
+            ClipboardManager cm=getSystemService(ClipboardManager.class);
+            if(cm!=null)cm.removePrimaryClipChangedListener(clipListener);
+            clipListener=null;
+        }
+    }
+
     @Override protected void onDestroy(){
         ready=false;
+        liveActive=false;
+        NotificationShare.setLiveForwarder(null,null);
+        detachClipboardWatcher();
         TransferService.end(this,client);
         updates.close();
         client.close();

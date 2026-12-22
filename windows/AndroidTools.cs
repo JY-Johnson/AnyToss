@@ -77,13 +77,40 @@ internal sealed class AndroidTools {
         if(key is not (85 or 87 or 88 or 24 or 25))throw new ArgumentException("无效媒体按键");
         return Adb(adb,"-s",d.Serial,"shell","input","keyevent",key.ToString());
     }
-    public static async Task Mirror(string adb,string scrcpy,Device d,bool control){
+    public static async Task<string> PairWireless(string adb,string endpoint,string code){
+        if(!Regex.IsMatch(endpoint,@"^[A-Za-z0-9.\[\]:_-]{3,128}:[1-9][0-9]{0,4}$"))throw new IOException("请输入有效的配对地址，例如 192.168.1.10:37123");
+        if(!Regex.IsMatch(code,@"^\d{6}$"))throw new IOException("请输入手机显示的 6 位无线调试配对码");
+        return await Adb(adb,"pair",endpoint,code);
+    }
+    public static async Task<string> ConnectWireless(string adb,string endpoint){
+        if(!Regex.IsMatch(endpoint,@"^[A-Za-z0-9.\[\]:_-]{3,128}:[1-9][0-9]{0,4}$"))throw new IOException("请输入有效的连接地址，例如 192.168.1.10:5555");
+        return await Adb(adb,"connect",endpoint);
+    }
+    public static async Task Mirror(string adb,string scrcpy,Device d,bool control,bool audio=false,Rectangle? bounds=null){
         var start=new ProcessStartInfo(scrcpy){UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Path.GetDirectoryName(scrcpy),
-            ArgumentList={"--serial="+d.Serial,"--no-clipboard-autosync","--no-audio"}};
+            ArgumentList={"--serial="+d.Serial,"--no-clipboard-autosync"}};
         start.Environment["ADB"]=adb;
+        if(!audio)start.ArgumentList.Add("--no-audio");
         if(!control)start.ArgumentList.Add("--no-control");
+        if(bounds is Rectangle b){
+            start.ArgumentList.Add("--window-x="+b.X);
+            start.ArgumentList.Add("--window-y="+b.Y);
+            start.ArgumentList.Add("--window-width="+b.Width);
+            start.ArgumentList.Add("--window-height="+b.Height);
+        }
         using var process=Process.Start(start)??throw new IOException("无法启动 scrcpy");
         if(await Task.Run(()=>process.WaitForExit(1200))&&process.ExitCode!=0)throw new IOException("投屏启动失败，请检查 scrcpy 版本和设备授权");
+    }
+    public static async Task<int> MirrorMany(string adb,string scrcpy,Device[] devices,bool control,bool audio){
+        if(devices.Length==0)throw new IOException("请先选中至少一台已授权设备");
+        var area=Screen.PrimaryScreen?.WorkingArea??new Rectangle(40,40,1280,760);
+        int cols=Math.Min(devices.Length,3),rows=(devices.Length+cols-1)/cols;
+        int w=Math.Max(320,(area.Width-40)/cols),h=Math.Max(480,(area.Height-40)/rows);
+        for(int i=0;i<devices.Length;i++){
+            var rect=new Rectangle(area.X+20+(i%cols)*w,area.Y+20+(i/cols)*h,w-12,h-12);
+            await Mirror(adb,scrcpy,devices[i],control,audio,devices.Length>1?rect:null);
+        }
+        return devices.Length;
     }
     public async Task Connect(string adb,Device d,bool reverse){
         await Disconnect();
@@ -116,59 +143,63 @@ internal sealed class AndroidTools {
 sealed partial class TossWindow {
     void Devices(){
         if(!ready||installing)return;
-        using var form=Dialog("随传 · Android 设备",530);
-        Caption(form,"仅用于已授权的 ADB 设备。点击刷新后启动本机 ADB。日常局域网互传无需调试权限。",16,48);
-        var list=new ListBox{Left=20,Top=66,Width=540,Height=125,HorizontalScrollbar=true};
+        using var form=Dialog("随传 · Android 设备（支持多机投屏与无线配对）",605);
+        Caption(form,"支持按住 Ctrl/Shift 多选设备同时平铺投屏。点击刷新后启动本机 ADB；日常局域网互传无需调试权限。",14,44);
+        var list=new ListBox{Left=20,Top=62,Width=540,Height=118,HorizontalScrollbar=true,SelectionMode=SelectionMode.MultiExtended};
         form.Controls.Add(list);
-        var status=Caption(form,"请连接设备并刷新列表。",398,60);
-        var connection=Caption(form,android.Status,275);
+        var audioBox=new CheckBox{Text="投屏时转发手机音频（需 Android 11+ 与新版 scrcpy）",AutoSize=true,Left=20,Top=184};
+        form.Controls.Add(audioBox);
+        var status=Caption(form,"请连接设备并刷新列表，或使用下方无线调试配对。",474,56);
+        var connection=Caption(form,android.Status,312);
         bool busy=false;
         form.FormClosing+=(_,e)=>{if(busy&&e.CloseReason==CloseReason.UserClosing)e.Cancel=true;};
         async void Run(Func<Task<string>> operation){
             if(busy)return;
             busy=true;
             status.Text="正在执行…";
-            foreach(Control item in form.Controls)if(item is Button or ListBox)item.Enabled=false;
+            foreach(Control item in form.Controls)if(item is Button or ListBox or TextBox)item.Enabled=false;
             try{status.Text=await operation();}
             catch(Exception ex){status.Text=ex.Message;}
             finally{
                 busy=false;
                 connection.Text=android.Status;
-                foreach(Control item in form.Controls)if(item is Button or ListBox)item.Enabled=true;
+                foreach(Control item in form.Controls)if(item is Button or ListBox or TextBox)item.Enabled=true;
             }
         }
         string Adb()=>AndroidTools.Find(prefs,"adb.exe");
-        AndroidTools.Device Device()=>list.SelectedItem is AndroidTools.Device{State:"device"} d?d:
+        AndroidTools.Device[] SelectedDevices()=>list.SelectedItems.OfType<AndroidTools.Device>().Where(d=>d.State=="device").ToArray();
+        AndroidTools.Device Device()=>SelectedDevices().FirstOrDefault()??
             throw new IOException("请选中列表中已授权的设备");
         void RequireIdle(){if(running)throw new IOException("请先结束当前传输任务");}
-        ButtonAt(form,"刷新设备",20,196,124,()=>Run(async ()=>{
+        ButtonAt(form,"刷新设备",20,214,124,()=>Run(async ()=>{
             list.Items.Clear();
             var devices=await AndroidTools.List(Adb());
             list.Items.AddRange(devices);
             if(devices.Length==1)list.SelectedIndex=0;
-            return devices.Length==0?"未发现设备，请检查数据线和已有的调试授权。":"请选择已授权设备后操作，未授权或离线设备不可用。";
+            return devices.Length==0?"未发现设备，请检查数据线或先完成无线调试连接。":"已发现 "+devices.Length+" 台设备。可多选同时平铺投屏。";
         }));
-        ButtonAt(form,"查询电量",156,196,124,()=>Run(()=>AndroidTools.Battery(Adb(),Device())));
+        ButtonAt(form,"查询电量",156,214,124,()=>Run(()=>AndroidTools.Battery(Adb(),Device())));
         void Project(bool control)=>Run(async ()=>{
-            var device=Device();
-            if(control&&MessageBox.Show(form,"授权本次投屏使用键盘和鼠标控制 "+device+"？","投屏控制",
+            var targets=SelectedDevices();
+            if(targets.Length==0)throw new IOException("请至少选中一台已授权设备");
+            if(control&&MessageBox.Show(form,"授权本次投屏使用键盘和鼠标控制 "+string.Join("、",targets.Select(d=>d.Model))+"？","投屏控制",
                 MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return "已取消控制";
-            await AndroidTools.Mirror(Adb(),AndroidTools.Find(prefs,"scrcpy.exe"),device,control);
-            return "已启动 scrcpy。关闭投屏窗口即可停止，自动同步剪贴板和音频已关闭。";
+            int n=await AndroidTools.MirrorMany(Adb(),AndroidTools.Find(prefs,"scrcpy.exe"),targets,control,audioBox.Checked);
+            return "已为 "+n+" 台设备启动 scrcpy。关闭投屏窗口即可停止。";
         });
-        ButtonAt(form,"只读投屏",292,196,124,()=>Project(false));
-        ButtonAt(form,"投屏并控制",428,196,132,()=>Project(true));
+        ButtonAt(form,"只读投屏",292,214,124,()=>Project(false));
+        ButtonAt(form,"投屏并控制",428,214,132,()=>Project(true));
         string[] labels=["上一曲","播放 / 暂停","下一曲","音量 −","音量 ＋"];
         int[] keys=[88,85,87,25,24];
         for(int i=0;i<keys.Length;i++){
             int index=i;
-            ButtonAt(form,labels[index],20+110*i,236,100,()=>Run(async ()=>{
+            ButtonAt(form,labels[index],20+110*i,256,100,()=>Run(async ()=>{
                 var device=Device();
                 await AndroidTools.Media(Adb(),device,keys[index]);
                 return device.Model+" · 已发送"+labels[index]+"按键";
             }));
         }
-        ButtonAt(form,"USB 发送到手机",20,308,172,()=>Run(async ()=>{
+        ButtonAt(form,"USB 发送到手机",20,342,172,()=>Run(async ()=>{
             RequireIdle();
             var device=Device();
             await android.Connect(Adb(),device,false);
@@ -176,19 +207,28 @@ sealed partial class TossWindow {
             form.BeginInvoke(form.Close);
             return "已连接";
         }));
-        ButtonAt(form,"USB 从手机接收",204,308,172,()=>Run(async ()=>{
+        ButtonAt(form,"USB 从手机接收",204,342,172,()=>Run(async ()=>{
             RequireIdle();
             await android.Connect(Adb(),Device(),true);
             return "关闭此窗口，在电脑接收页选择 127.0.0.1 并开始接收。手机手动输入 127.0.0.1 和电脑指纹发送。";
         }));
-        ButtonAt(form,"断开传输通道",388,308,172,()=>Run(async ()=>{
+        ButtonAt(form,"断开传输通道",388,342,172,()=>Run(async ()=>{
             RequireIdle();
             await android.Disconnect();
             return "传输通道已断开";
         }));
-        Caption(form,"接收端请使用 127.0.0.1 并开始接收。发送端仍需核对指纹。使用后请断开传输通道。",350,46);
-        ButtonAt(form,"工具设置…",20,474,136,()=>{form.Close();Post(Settings);});
-        form.CancelButton=ButtonAt(form,"关闭",448,474,112,form.Close);
+        Caption(form,"无线调试连接（手机开发者选项 → 无线调试，先配对一次，再连接 IP:端口）：",390,22);
+        var addrBox=new TextBox{Left=20,Top=416,Width=220,PlaceholderText="192.168.1.10:37123"};
+        var codeBox=new TextBox{Left=248,Top=416,Width=96,PlaceholderText="6位配对码",MaxLength=6};
+        form.Controls.AddRange([addrBox,codeBox]);
+        ButtonAt(form,"无线配对",352,414,98,()=>Run(()=>AndroidTools.PairWireless(Adb(),addrBox.Text.Trim(),codeBox.Text.Trim())));
+        ButtonAt(form,"无线连接",458,414,102,()=>Run(async ()=>{
+            string res=await AndroidTools.ConnectWireless(Adb(),addrBox.Text.Trim());
+            list.Items.Clear();list.Items.AddRange(await AndroidTools.List(Adb()));
+            return res;
+        }));
+        ButtonAt(form,"工具设置…",20,548,136,()=>{form.Close();Post(Settings);});
+        form.CancelButton=ButtonAt(form,"关闭",448,548,112,form.Close);
         form.ShowDialog(this);
     }
 }

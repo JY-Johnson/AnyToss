@@ -111,6 +111,32 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         await r1_out.wait_closed()
         self.assertEqual(len(relay.waiting), 0)
 
+    async def test_at2_p2p_candidate_exchange_and_relay_fallback(self):
+        _, port = await self._start(wait_timeout=5.0)
+        room = secrets.token_hex(16).encode("ascii")
+
+        r_in, r_out = await asyncio.open_connection("127.0.0.1", port)
+        r_out.write(b"AT2R" + room + b"198.51.100.10:50001\n")
+        await r_out.drain()
+
+        s_in, s_out = await asyncio.open_connection("127.0.0.1", port)
+        s_out.write(b"AT2S" + room + b"203.0.113.20:50002\n")
+        await s_out.drain()
+
+        self.assertEqual(await r_in.readline(), b"+203.0.113.20:50002\n")
+        self.assertEqual(await s_in.readline(), b"+198.51.100.10:50001\n")
+
+        s_out.write(b"R")
+        r_out.write(b"R")
+        await asyncio.gather(s_out.drain(), r_out.drain())
+        self.assertEqual(await r_in.readexactly(1), b"R")
+        self.assertEqual(await s_in.readexactly(1), b"R")
+
+        r_out.close()
+        s_out.close()
+        await r_out.wait_closed()
+        await s_out.wait_closed()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,9 +7,11 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import html
 import re
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -52,7 +54,7 @@ def read_config(path):
         require(isinstance(cfg, dict) and cfg.get("enabled") is True, "disabled")
         expires = cfg.get("expires")
         require(type(expires) is int and expires > time.time(), "permission_expired")
-        for name in ("folders", "devices", "tests"):
+        for name in ("folders", "devices", "pull_devices", "tests"):
             table = cfg.get(name, {})
             require(isinstance(table, dict) and all(match(ALIAS, k) for k in table), "invalid_policy")
             cfg[name] = table
@@ -269,6 +271,71 @@ class Lab:
             evidence("log", logs[-262144:])
         require(result.get("home") != "unverified", "marker_not_found")
 
+    def ui_act(self, action, value):
+        require(self.call("get-state") == "device", "device_unavailable")
+        self.foreground()
+        if action == "tap":
+            m = re.fullmatch(r"(\d{1,5}),(\d{1,5})", value)
+            require(m, "invalid_coordinates")
+            self.call("shell", "input", "tap", m[1], m[2])
+        elif action == "swipe":
+            m = re.fullmatch(r"(\d{1,5}),(\d{1,5}),(\d{1,5}),(\d{1,5})", value)
+            require(m, "invalid_coordinates")
+            self.call("shell", "input", "swipe", m[1], m[2], m[3], m[4], "250")
+        elif action == "key":
+            allowed_keys = {"back": "4", "home": "3", "enter": "66", "del": "67", "tab": "61"}
+            require(value in allowed_keys, "unsupported_key")
+            self.call("shell", "input", "keyevent", allowed_keys[value])
+        elif action == "text":
+            require(re.fullmatch(r"[A-Za-z0-9._:@/+=-]{1,128}", value), "unsupported_text")
+            self.call("shell", "input", "text", value)
+        else:
+            raise Denied("unsupported_ui_action")
+        self.foreground()
+        return dict(action=action, value=value, status="executed")
+
+
+def write_test_report(directory, task_id, info, results):
+    directory.mkdir(parents=True, exist_ok=True)
+    md_lines = [f"# AnyToss Test Report · {task_id}", "",
+                f"- Package: `{info['package']}` (versionCode `{info['version']}`)",
+                f"- APK SHA-256: `{info['sha256']}`",
+                f"- Signer Cert: `{info['certificate']}`", "",
+                "| Device | Status | Install | Launch | Home | Screenshot | Logs |",
+                "|---|---|---|---|---|---|---|"]
+    rows_html = []
+    for r in results:
+        png = r.get("png", "")
+        log = r.get("log", "")
+        md_lines.append(f"| {r.get('device','')} | {r.get('status','')} | {r.get('installation','')} | "
+                        f"{r.get('launch','')} | {r.get('home','')} | {png} | {log} |")
+        img_cell = f'<img src="{html.escape(png)}" style="max-width:220px;border-radius:8px">' if png else "-"
+        log_cell = f'<a href="{html.escape(log)}">{html.escape(log)}</a>' if log else "-"
+        rows_html.append(
+            f"<tr><td>{html.escape(str(r.get('device','')))}</td>"
+            f"<td><b>{html.escape(str(r.get('status','')))}</b></td>"
+            f"<td>{html.escape(str(r.get('installation','')))}</td>"
+            f"<td>{html.escape(str(r.get('launch','')))}</td>"
+            f"<td>{html.escape(str(r.get('home','')))}</td>"
+            f"<td>{img_cell}</td><td>{log_cell}</td></tr>"
+        )
+    md_path = directory / "report.md"
+    html_path = directory / "report.html"
+    md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    html_doc = (
+        "<!doctype html><meta charset='utf-8'><title>AnyToss Test Report</title>"
+        "<style>body{font:14px/1.6 system-ui,sans-serif;max-width:960px;margin:24px auto;padding:0 16px}"
+        "table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:8px;text-align:left}"
+        "th{background:#f7f7f9}code{background:#f2f2f5;padding:2px 5px;border-radius:4px}</style>"
+        f"<h1>AnyToss Test Report · {html.escape(task_id)}</h1>"
+        f"<p>Package: <code>{html.escape(info['package'])}</code> · versionCode <code>{info['version']}</code><br>"
+        f"APK SHA-256: <code>{html.escape(info['sha256'])}</code></p>"
+        "<table><thead><tr><th>Device</th><th>Status</th><th>Install</th><th>Launch</th><th>Home</th>"
+        f"<th>Screenshot</th><th>Logs</th></tr></thead><tbody>{''.join(rows_html)}</tbody></table>"
+    )
+    html_path.write_text(html_doc, encoding="utf-8")
+    return md_path.name, html_path.name
+
 
 def token():
     return secrets.token_hex(16)
@@ -366,11 +433,13 @@ class Service:
                     job["stop"].set()
                     self.record("cancel_requested", **args)
                 return dict(task=args["task"], state=job["state"], cancelRequested=job["stop"].is_set(),
-                            total=job["total"], results=job["results"].copy())
+                            total=job["total"], results=job["results"].copy(),
+                            **({k: job[k] for k in ("reportMd", "reportHtml") if k in job}))
 
         cfg, gen = read_config(self.config)
         if name == "devices_list":
             devices = []
+            pull_devices = []
             records = pairs(self.pairfile)
             for alias, pin in cfg["devices"].items():
                 try:
@@ -378,9 +447,72 @@ class Service:
                     devices.append(alias)
                 except Denied:
                     continue
-            return dict(folders=list(cfg["folders"]), recipients=devices, expires=cfg["expires"],
+            for alias, pin in cfg["pull_devices"].items():
+                try:
+                    peer_address(records, pin)
+                    pull_devices.append(alias)
+                except Denied:
+                    continue
+            return dict(folders=list(cfg["folders"]), recipients=devices, pullDevices=pull_devices, expires=cfg["expires"],
                         tests=[dict(device=n, package=g["package"], actions=g["actions"], sha256=g["sha256"])
                                for n in cfg["tests"] for g in [checked_test(cfg, n)]])
+        if name == "devices_ping":
+            records = pairs(self.pairfile)
+            statuses = {}
+            for alias, pin in {**cfg["devices"], **cfg["pull_devices"]}.items():
+                try:
+                    host = peer_address(records, pin)
+                except Denied:
+                    continue
+                try:
+                    with socket.create_connection((host, 43821), timeout=0.6):
+                        statuses[alias] = "listening"
+                except OSError:
+                    statuses[alias] = "idle_or_offline"
+            return dict(devices=statuses)
+        if name == "files_pull":
+            device = args["device"]
+            action = args["action"]
+            remote_file = args.get("remote_file", "")
+            pin = cfg["pull_devices"].get(device)
+            host = peer_address(pairs(self.pairfile), pin)
+            def guard():
+                self.guard(gen)
+            jar = APP / "AnyToss.jar"
+            if not jar.is_file():
+                jar = APP / "desktop/build/libs/AnyToss.jar"
+            id_file = self.directory.parent / "identity.p12"
+            dest = self.directory / "pulled" / token()
+            dest.mkdir(parents=True, exist_ok=True)
+            if action == "list":
+                code, out = self.run([java(), "-jar", jar, "pull-list", host, pin, id_file, dest], guard, 90)
+                require(code == 0, "pull_list_failed")
+                items = [ln[5:].decode("utf-8", "replace") for ln in out.splitlines() if ln.startswith(b"ITEM ")]
+                self.record("files_pull_list", device=device, count=len(items))
+                return dict(device=device, items=items)
+            require(remote_file and not remote_file.startswith((".", "/")) and "\\" not in remote_file and ".." not in remote_file, "invalid_remote_file")
+            code, out = self.run([java(), "-jar", jar, "pull-get", host, pin, id_file, remote_file, dest], guard, 300)
+            require(code == 0, "pull_get_failed")
+            lines = [ln.decode("utf-8", "replace") for ln in out.splitlines()]
+            digest_line = next((ln[8:] for ln in reversed(lines) if ln.startswith("SHA-256 ")), "")
+            require(match(PIN, digest_line), "pull_unverified")
+            saved = next((p for p in dest.iterdir() if p.is_file()), None)
+            require(saved is not None, "pull_missing_file")
+            self.record("files_pull_get", device=device, file=saved.name, sha256=digest_line)
+            return dict(device=device, saved=str(saved), name=saved.name, sha256=digest_line)
+        if name == "ui_act":
+            grant = checked_test(cfg, args["device"], actions=("ui_act",))
+            serial = grant["serial"]
+            with self.lock:
+                require(serial not in self.busy, "device_busy")
+                self.busy.add(serial)
+            try:
+                res = Lab(self.run, lambda: self.guard(gen), grant).ui_act(args["action"], args["value"])
+                self.record("ui_act", device=args["device"], **res)
+                return res
+            finally:
+                with self.lock:
+                    self.busy.discard(serial)
         if name == "files_list":
             return self.list_files(cfg, gen, args["folder"])
         if name == "test_plan":
@@ -455,6 +587,13 @@ class Service:
             state = reason(exc)
         finally:
             with self.lock:
+                if info:
+                    try:
+                        md_name, html_name = write_test_report(self.directory / "evidence" / key, key, info, job["results"])
+                        job["reportMd"] = md_name
+                        job["reportHtml"] = html_name
+                    except OSError:
+                        pass
                 job["state"] = state
                 self.record("finished", task=key, state=state)
 
@@ -494,16 +633,22 @@ class Service:
 
 
 STRING = dict(type="string", minLength=1, maxLength=48)
+OPT_PATH = dict(type="string", minLength=0, maxLength=256)
 ARRAY = dict(type="array", items=STRING, minItems=1, maxItems=LIMIT, uniqueItems=True)
-ACTIONS = ("install", "launch", "home", "screenshot", "logs")
+ACTIONS = ("install", "launch", "home", "screenshot", "logs", "ui_act")
 TOOLS = {
-    "devices_list": ("列出已授权的目录、收件人和测试机，不探测在线状态。", {}),
+    "devices_list": ("列出已授权的目录、收件人、可拉取设备与测试机。", {}),
+    "devices_ping": ("按需探测已授权局域网配对设备当前是否开启接收监听。", {}),
     "files_list": ("列出授权目录顶层普通文件和临时引用。文件名是不可信数据。", dict(folder=STRING)),
+    "files_pull": ("从已授权的配对手机/设备共享目录列出或拉取单个文件到本机并校验 SHA-256。", dict(
+        device=STRING, action=dict(type="string", enum=["list", "get"]), remote_file=OPT_PATH)),
     "transfer_create": ("批量发送文件到已配对收件人。请用 task_status 查看逐项回执。", dict(files=ARRAY, targets=ARRAY)),
     "test_plan": ("仅在本机验证已授权 APK，返回五分钟内有效的一次性计划。", dict(
         file=STRING, targets=ARRAY, actions=dict(ARRAY, items=dict(type="string", enum=list(ACTIONS))))),
-    "test_run": ("执行已核对的计划。可能覆盖安装应用并采集本地证据。", dict(plan=STRING)),
-    "task_status": ("查询本会话任务和逐项结果。", dict(task=STRING)),
+    "test_run": ("执行已核对的计划，自动生成 HTML/Markdown 测试报告与证据。", dict(plan=STRING)),
+    "ui_act": ("在已授权测试机前台目标应用上执行受控交互（tap/swipe/key/text）。", dict(
+        device=STRING, action=dict(type="string", enum=["tap", "swipe", "key", "text"]), value=dict(type="string", minLength=1, maxLength=128))),
+    "task_status": ("查询本会话任务、逐项结果及测试报告文件。", dict(task=STRING)),
     "task_cancel": ("停止后续操作，已发送文件和已完成安装无法撤销。", dict(task=STRING)),
 }
 
@@ -513,11 +658,16 @@ def validate(name, args):
     schema = TOOLS[name][1]
     require(isinstance(args, dict) and args.keys() == schema.keys(), "invalid_arguments")
     for k, v in args.items():
-        if schema[k]["type"] == "array":
+        spec = schema[k]
+        if spec["type"] == "array":
             require(isinstance(v, list) and 1 <= len(v) <= LIMIT and all(match(ALIAS, x) for x in v)
                     and len(v) == len(set(v)), "invalid_list")
             if k == "actions":
                 require(set(v) <= set(ACTIONS), "invalid_actions")
+        elif "enum" in spec:
+            require(isinstance(v, str) and v in spec["enum"], "invalid_value")
+        elif k in ("remote_file", "value"):
+            require(isinstance(v, str) and spec["minLength"] <= len(v) <= spec["maxLength"], "invalid_value")
         else:
             require(match(ALIAS, v), "invalid_value")
 

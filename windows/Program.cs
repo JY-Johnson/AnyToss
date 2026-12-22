@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Security.Cryptography;
@@ -52,7 +53,8 @@ sealed partial class TossWindow : Form {
     readonly Process engine = new();
     string[] selected = [];
     string? selectedFolder;
-    bool running, closing, started, installing;
+    bool running, closing, started, installing, liveActive, suppressClipboard;
+    const int WM_CLIPBOARDUPDATE = 0x031D;
 
     public TossWindow(string pipeName,string[] args) {
         isolated=args is ["--isolated"]||Checking;
@@ -98,6 +100,26 @@ sealed partial class TossWindow : Form {
                 Close();
             }
         };
+    }
+
+    void SendLocalBattery(){
+        var p=SystemInformation.PowerStatus;
+        int pct=p.BatteryLifePercent<=1f&&p.BatteryLifePercent>=0f?(int)Math.Round(p.BatteryLifePercent*100):-1;
+        bool charging=p.PowerLineStatus==PowerLineStatus.Online;
+        Write(new{cmd="liveSend",data=new{type="status",battery=pct,charging,platform="windows",name=Environment.MachineName}});
+    }
+
+    protected override void WndProc(ref Message m){
+        if(m.Msg==WM_CLIPBOARDUPDATE&&liveActive&&!suppressClipboard&&!Checking){
+            try{
+                if(Clipboard.ContainsText()){
+                    string text=Clipboard.GetText();
+                    if(text.Length is >0 and <=65536)
+                        Write(new{cmd="liveSend",data=new{type="clipboard",text}});
+                }
+            }catch(ExternalException){}
+        }
+        base.WndProc(ref m);
     }
 
     void Restore(){ Show();WindowState=FormWindowState.Normal;Activate(); }
@@ -174,6 +196,37 @@ sealed partial class TossWindow : Form {
                     !(parsed.RootElement.TryGetProperty("textOnly",out var textOnly)&&textOnly.ValueKind==JsonValueKind.True)){
                     if(selectedFolder!=null)selectedFolder=null;
                     else if(selected.Length>0)selected=selected[1..];
+                }
+                if(kind=="liveConnected"){
+                    liveActive=true;
+                    if(!Checking&&IsHandleCreated)RemoteInput.AddClipboardFormatListener(Handle);
+                    SendLocalBattery();
+                }
+                if(kind=="liveDisconnected"||kind=="idle"){
+                    if(liveActive){
+                        liveActive=false;
+                        if(!Checking&&IsHandleCreated)RemoteInput.RemoveClipboardFormatListener(Handle);
+                    }
+                }
+                if(kind=="liveClipboard"&&!Checking&&parsed.RootElement.TryGetProperty("text",out var clipEl)){
+                    string? txt=clipEl.GetString();
+                    if(!string.IsNullOrEmpty(txt)&&txt.Length<=65536){
+                        suppressClipboard=true;
+                        try{Clipboard.SetText(txt);}catch(ExternalException){}
+                        finally{suppressClipboard=false;}
+                    }
+                }
+                if(kind=="liveControl"&&!Checking&&parsed.RootElement.TryGetProperty("data",out var ctrlEl)){
+                    RemoteInput.Execute(ctrlEl);
+                }
+                if(kind=="liveNotification"&&!Checking&&parsed.RootElement.TryGetProperty("data",out var notifEl)){
+                    bool removed=notifEl.TryGetProperty("removed",out var rem)&&rem.ValueKind==JsonValueKind.True;
+                    if(!removed){
+                        string title=notifEl.TryGetProperty("title",out var t)?(t.GetString()??"手机通知"):"手机通知";
+                        string body=notifEl.TryGetProperty("text",out var b)?(b.GetString()??""):"";
+                        if(!string.IsNullOrWhiteSpace(title+body))
+                            tray.ShowBalloonTip(4000,title,body.Length>180?body[..180]:body,ToolTipIcon.Info);
+                    }
                 }
                 if(kind=="idle")running=sendingFiles=false;
                 if((kind is "offer" or "pairOffer" or "collabOffer")&&!Visible)tray.ShowBalloonTip(4000,"AnyToss","收到请求，请打开随传确认。",ToolTipIcon.Info);
@@ -271,13 +324,30 @@ sealed partial class TossWindow : Form {
                 case "clear":Choose([]);break;
                 case "inbox":Inbox();break;
                 case "appearance":break;
+                case "openUrl":
+                    string url=m.GetProperty("url").GetString()??"";
+                    if(Uri.TryCreate(url,UriKind.Absolute,out var parsedUri)&&(parsedUri.Scheme=="https"||parsedUri.Scheme=="http"))
+                        Process.Start(new ProcessStartInfo(parsedUri.AbsoluteUri){UseShellExecute=true});
+                    break;
+                case "autoSync":
+                    Write(new{cmd,path=m.TryGetProperty("path",out var sp)?sp.GetString():"",pin=m.TryGetProperty("pin",out var ap)?ap.GetString():""});
+                    break;
+                case "liveSend":
+                    if(m.TryGetProperty("data",out var liveData))Write(new{cmd,data=liveData});
+                    break;
+                case "pairCapability":
+                    Write(new{cmd,pin=m.GetProperty("pin").GetString(),capability=m.GetProperty("capability").GetString(),enabled=m.GetProperty("enabled").GetBoolean()});
+                    break;
                 case "pair":
                 case "send":
                 case "sendText":
                 case "sendMany":
                 case "collab":
                 case "relaySend":
+                case "relaySendText":
+                case "relayCollab":
                 case "relayReceive":
+                case "liveConnect":
                     if(running)return;
                     Write(TransferRequest(cmd,m));
                     running=true;

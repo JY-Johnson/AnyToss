@@ -38,6 +38,7 @@ internal static class IntegrationChecks {
                 new DesktopPrefs().Save(folder.FullName);
                 Check(DesktopPrefs.Load(folder.FullName)==new DesktopPrefs(),"reset preferences");
             }finally{File.Delete(Path.Combine(folder.FullName,"windows.json"));folder.Delete();}
+            Check(RemoteInput.MapKey("play")==0xB3&&RemoteInput.MapKey("enter")==0x0D&&RemoteInput.MapKey("win")==null,"remote input key allowlist");
         }catch(Exception ex){report.Add(ex.ToString());Environment.ExitCode=1;}
         File.WriteAllLines(Path.Combine(AppContext.BaseDirectory,"windows-check.txt"),report);
     }

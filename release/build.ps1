@@ -22,6 +22,14 @@ try {
     if($LASTEXITCODE){throw 'Gradle failed'}
     & .\windows\package.ps1 -LocalTest:$LocalTest
     Copy-Item release/install.ps1 -Destination $out
+    $setupOut = Join-Path $out 'setup-build'
+    dotnet publish installer/AnyTossSetup.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:Version=$v -p:DebugType=None -p:IncludeSourceRevisionInInformationalVersion=false -o $setupOut
+    if($LASTEXITCODE){throw 'Windows GUI setup build failed'}
+    $setupExe = "$out/AnyToss-$v-Setup.exe"
+    Copy-Item "$setupOut/AnyToss-Setup.exe" -Destination $setupExe -Force
+    Remove-Item $setupOut -Recurse -Force
+    & $setupExe --self-check
+    if($LASTEXITCODE){throw 'Windows GUI setup self-check failed'}
     try {
         $env:ANYTOSS_SIGN_PASSWORD=[Text.Encoding]::UTF8.GetString((Read-SigningBytes 'android.dpapi'))
         & $signer sign --ks "$dir/android.p12" --ks-key-alias anytoss --ks-pass env:ANYTOSS_SIGN_PASSWORD --v4-signing-enabled false --out $apk android/build/outputs/apk/release/android-release-unsigned.apk

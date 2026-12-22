@@ -1,16 +1,17 @@
 'use strict';
-// Lightweight bilingual (zh-CN / en) overlay. Default is zh-CN.
+// Full-coverage bilingual (zh-CN / en) overlay. Default is zh-CN.
 ;(function(){
  let lang='zh'
  try{const saved=JSON.parse(localStorage.getItem('lang')??'null');if(saved==='en'||saved==='zh')lang=saved}catch{}
- const map={
+ const exact={
   '传送':'Transfer','设备':'Devices','任务':'Activity','授权':'Trust','设置':'Settings',
   '收件箱':'Inbox','收文件':'Receive','进行中':'Active','附近':'Nearby',
   '发送到':'Send to','连接码':'QR Code','手动连接':'Manual','全部设备':'All Devices',
   '选择文件':'Select Files','文件夹':'Folder','移除':'Clear','发送':'Send','选设备':'Choose Device',
   '拖放文件到这里':'Drop files here','选择照片或文件':'Choose photos or files',
   '支持一次选择多个文件':'Select multiple files at once',
-  '发文字 / 剪贴板':'Text / Clipboard','共享目录':'Shared Folder',
+  '发文字 / 剪贴板':'Text / Clipboard','共享目录':'Shared Folder','远程文件':'Remote Files',
+  '实时协同':'Live Sync','遥控电脑':'Remote PC','触控板/键鼠':'Touchpad','断开协同':'Disconnect',
   '最近传输':'Recent Transfers','查看全部':'View All',
   '完成的收发记录会显示在这里':'Completed transfers will appear here',
   '端到端加密':'End-to-End Encrypted','返回':'Back','重新查找':'Scan Again','查找中':'Scanning',
@@ -23,9 +24,58 @@
   'Windows 设置':'Windows Settings','Android 存储与通知':'Android Storage & Notifications',
   '打开收件箱':'Open Inbox','打开收件箱并导出':'Open & Export Inbox',
   '清理续传缓存':'Clear Resume Cache','清空传输记录':'Clear History',
-  '取消':'Cancel','完成':'Done','停止':'Stop','接收':'Accept','拒绝':'Decline',
+  '取消':'Cancel','完成':'Done','关闭':'Close','停止':'Stop','接收':'Accept','拒绝':'Decline',
   '开始接收':'Start Receiving','刷新本机地址':'Refresh Addresses','选择设备':'Select Device',
-  '界面语言':'Language','切换为英文':'Switch to English','切换为中文':'Switch to Chinese'
+  '界面语言':'Language','切换为英文':'Switch to English','切换为中文':'Switch to Chinese',
+  '发送文字或链接':'Send Text or Link','发送文字':'Send Text','读取剪贴板':'Read Clipboard',
+  '收到的文字':'Received Text','打开链接':'Open Link','复制':'Copy',
+  '浏览目录':'Browse','同步顶层':'Sync Top-Level','返回上级':'Up','上传已选文件':'Upload Selected','新建文件夹':'New Folder',
+  '左键':'Left Click','右键':'Right Click','双击':'Double Click','上滚':'Scroll Up','下滚':'Scroll Down',
+  '回车':'Enter','退格':'Backspace','上一曲':'Prev','播放/暂停':'Play/Pause','下一曲':'Next',
+  '音量−':'Vol −','音量＋':'Vol +','静音':'Mute','锁屏':'Lock PC',
+  '实时手机通知':'Live Phone Notifications','回复':'Reply','清除':'Dismiss',
+  '换一个房间码':'New Room Code','复制房间码':'Copy Room Code','跨网发文字':'Relay Text','跨网浏览共享':'Relay Browse',
+  '跨网接收':'Relay Receive','跨网发送':'Relay Send',
+  '自动同步剪贴板（实时协同期间）':'Auto-sync clipboard during Live Sync',
+  '实时同步手机通知与回复':'Real-time phone notifications & reply',
+  '允许该设备遥控本机键鼠/媒体/锁屏':'Allow remote mouse, keyboard, media & lock',
+  '允许免确认浏览并读写已共享目录':'Allow remote browse & sync of shared folder',
+  '常用':'Frequent','办公':'Work','测试机':'Test Lab','全部':'All','清除分组':'Clear Group',
+  '连续接收 10 分钟':'Continuous receive (10 min)',
+  '接收时允许附近设备发现':'Advertise to nearby devices while receiving',
+  '每天自动检查更新':'Check for updates daily',
+  '发现新版时自动下载':'Download updates automatically',
+  '离开页面后继续收发':'Keep running in background',
+  '后台传输':'Background Transfer',
+  '恢复逐项确认':'Require Per-File Approval','允许自动接收':'Enable Auto-Receive',
+  '解除本机配对':'Unpair Device','核对并请求配对':'Verify & Pair',
+  '指纹一致，配对':'Fingerprints Match, Pair','指纹一致，发送':'Fingerprints Match, Send',
+  '请求发送':'Request Send','共享目录请求':'Shared Folder Request','允许本次请求':'Allow Once',
+  '接收这个文件？':'Accept this file?','配对请求':'Pairing Request',
+  '识别连接码':'Scan QR Code','选择图片':'Choose Image','拍照识别':'Take Photo',
+  '在此区域拖动控制鼠标 · 轻点左键':'Drag to move cursor · Tap to click'
+ }
+ const prefixes=[
+  ['双向配对 · ','Paired Devices · '],
+  ['单向记住 · ','Remembered Receivers · '],
+  ['当前版本 ','Current Version '],
+  ['上次检查 · ','Last Checked · '],
+  ['群发 (','Group Send ('],
+  ['手机通知 (','Notifications ('],
+  ['通知 (','Notif ('],
+  ['实时协同已连接 · ','Live Sync Connected · '],
+  ['远程文件 · ','Remote Files · '],
+  ['遥控 ','Remote '],
+  ['发送到 ','Send to '],
+  ['与 ','Pair with ']
+ ]
+ function translate(text){
+  const t=text.trim()
+  if(exact[t])return text.replace(t,exact[t])
+  for(const [zh,en] of prefixes){
+   if(t.startsWith(zh))return text.replace(zh,en)
+  }
+  return text
  }
  function apply(root){
   if(lang!=='en'||!root)return
@@ -33,8 +83,7 @@
   const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT)
   let node
   while((node=walker.nextNode())){
-   const raw=node.nodeValue,trimmed=raw.trim()
-   if(trimmed&&map[trimmed])node.nodeValue=raw.replace(trimmed,map[trimmed])
+   if(node.nodeValue&&node.nodeValue.trim())node.nodeValue=translate(node.nodeValue)
   }
  }
  window.AnyTossI18n={

@@ -22,7 +22,7 @@ def configure(path, api):
         table.heading(name, text=label)
         table.column(name, width=width)
     table.pack(fill="both", expand=True)
-    labels = dict(folders="文件夹", devices="收件人", tests="测试机")
+    labels = dict(folders="文件夹", devices="收件人", pull_devices="可拉取设备", tests="测试机")
     mapping = {}
     before = path.read_bytes() if path.exists() else b""
     try:
@@ -87,6 +87,23 @@ def configure(path, api):
         if i:
             add("devices", available[i-1][0])
 
+    def pull_device():
+        records = api.pairs(path.parent.parent / "pairs.json")
+        available = []
+        for pin, entry in records.items():
+            try:
+                host = api.peer_address(records, pin)
+                available.append((pin, entry.get("label", ""), host))
+            except api.Denied:
+                pass
+        if not available:
+            messagebox.showinfo("未发现配对", "请先在随传客户端配对一台局域网设备。")
+            return
+        prompt = "\n".join(f"{i+1}. {label} · {host} · {pin[:16]}" for i, (pin, label, host) in enumerate(available))
+        i = simpledialog.askinteger("添加可拉取设备", prompt + "\n\n输入允许 Agent 从其共享目录拉取文件的设备序号", minvalue=1, maxvalue=len(available))
+        if i:
+            add("pull_devices", available[i-1][0])
+
     def lab():
         serial = simpledialog.askstring("测试机", "输入已由你授权调试的专用测试机序列号。\n本步骤只保存授权，不连接设备。")
         if not serial:
@@ -124,6 +141,8 @@ def configure(path, api):
                 actions.append("screenshot")
             if messagebox.askyesno("日志", "允许保存应用进程的最近日志到本机？日志可能包含敏感信息。", default="no"):
                 actions.append("logs")
+            if messagebox.askyesno("受控交互", "允许在测试应用处于前台时执行受控点击、滑动和按键？", default="no"):
+                actions.append("ui_act")
         add("tests", dict(serial=serial, sha256=digest, certificate=meta["certificate"],
                           package=meta["package"], marker=marker, actions=actions))
 
@@ -136,7 +155,7 @@ def configure(path, api):
     def save(revoke=False):
         nonlocal before, policy
         if revoke:
-            policy = dict(enabled=False, expires=0, folders={}, devices={}, tests={})
+            policy = dict(enabled=False, expires=0, folders={}, devices={}, pull_devices={}, tests={})
         else:
             if not any(policy[k] for k in labels):
                 save(True)
@@ -161,7 +180,7 @@ def configure(path, api):
 
     first = ttk.Frame(box)
     first.pack(fill="x", pady=10)
-    for text, fn in (("添加文件夹", directory), ("添加收件人", device), ("添加测试机", lab), ("移除选中", remove)):
+    for text, fn in (("添加文件夹", directory), ("添加收件人", device), ("添加拉取设备", pull_device), ("添加测试机", lab), ("移除选中", remove)):
         ttk.Button(first, text=text, command=fn).pack(side="left", padx=(0, 6))
     ttk.Label(box, text=str(path), foreground="#555555").pack(anchor="w")
     ttk.Button(box, text="撤销全部", command=lambda: save(True)).pack(side="left", pady=(12, 0))

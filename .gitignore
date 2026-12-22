@@ -31,6 +31,8 @@ dist/
 build/
 /windows/bin/
 /windows/obj/
+/installer/bin/
+/installer/obj/
 # Local editor and OS files
 .idea/
 .DS_Store

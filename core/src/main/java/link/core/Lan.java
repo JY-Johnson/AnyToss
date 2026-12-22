@@ -18,16 +18,18 @@ public final class Lan implements Closeable {
     public static final int PORT = 43821;
     private static final int WAIT_MS = 120_000;
     private static final String V3="anytoss/3";
-    private static final int PAIR=0x444c0301, FILES=0x444c0302, SHARE=0x444c0303;
-    interface Exchange {
+    private static final int PAIR=0x444c0301, FILES=0x444c0302, SHARE=0x444c0303, LIVE=0x444c0304;
+    public interface Exchange {
         void run(DataInputStream in,DataOutputStream out,String peer) throws IOException;
     }
     interface Tunnel {
         Socket join(String endpoint,String room,boolean receiver,Consumer<Socket> register) throws IOException;
     }
     private Exchange exchange;
+    private Exchange liveHandler;
     private Tunnel tunnel=Relay::join;
     Lan exchange(Exchange value){exchange=value;return this;}
+    Lan live(Exchange value){liveHandler=value;return this;}
     Lan tunnel(Tunnel value){tunnel=value==null?Relay::join:value;return this;}
     private final List<Closeable> resources = new ArrayList<>();
     private boolean closed;
@@ -155,6 +157,32 @@ public final class Lan implements Closeable {
         return connect(host,port,code,items,status,null,"",false);
     }
 
+    public Result pullFiles(String host,int port,String code,Identity identity,String name,
+                            Exchange action,Observer status) throws IOException,GeneralSecurityException {
+        return exchange(action).connect(host,port,code,Collections.emptyList(),status,identity,name,false);
+    }
+
+    void connectLive(String host,int port,String code,Identity identity,String name,
+                     Observer status,Exchange live) throws IOException,GeneralSecurityException {
+        InetAddress ip=address(host);
+        SSLContext context=client(code,identity);
+        status.accept("正在建立实时协同连接");
+        SSLSocket socket=track((SSLSocket)context.getSocketFactory().createSocket());
+        socket.connect(new InetSocketAddress(ip,port),8000);
+        boolean modern=handshake(socket,true);
+        if(!modern)throw new IOException("对端不支持实时协同，请升级客户端");
+        String remote=pin((X509Certificate)socket.getSession().getPeerCertificates()[0]);
+        status.verified(remote);
+        socket.setSoTimeout(1_000);
+        DataInputStream in=new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+        DataOutputStream out=new DataOutputStream(socket.getOutputStream());
+        out.writeInt(LIVE);
+        out.writeUTF(Nearby.label(name));
+        out.flush();
+        if(in.readUnsignedByte()!=ACCEPT)throw new IOException("对方未配对或拒绝实时协同");
+        live.run(in,out,remote);
+    }
+
     Result connect(String host,int port,String code,List<Item> items,Observer status,
                    Identity identity,String name,boolean pairing) throws IOException,GeneralSecurityException {
         if (!pairing&&exchange==null&&(items.isEmpty() || items.size() > MAX_ITEMS)) throw new IOException("每批可发送 1 至 100 项");
@@ -254,6 +282,11 @@ public final class Lan implements Closeable {
                 exchange.run(in,out,fingerprint);
                 return null;
             }
+            if(kind==LIVE&&liveHandler!=null){
+                socket.setSoTimeout(1_000);
+                liveHandler.run(in,out,fingerprint);
+                return null;
+            }
             if(kind==PAIR){
                 boolean accepted=status.confirmPair(address,fingerprint,name);
                 out.writeByte(accepted?ACCEPT:REFUSE);
@@ -288,13 +321,16 @@ public final class Lan implements Closeable {
 
     Result relaySend(String endpoint,String room,String code,List<Item> items,Observer status,
                      Identity identity,String name) throws IOException,GeneralSecurityException {
-        if(items.isEmpty()||items.size()>MAX_ITEMS)throw new IOException("每批可发送 1 至 100 项");
+        if(exchange==null&&(items.isEmpty()||items.size()>MAX_ITEMS))throw new IOException("每批可发送 1 至 100 项");
         if(identity==null)throw new IOException("缺少本机身份");
         SSLContext context=client(code,identity);
         for(Item item:items)checkName(item.name());
-        status.item(items.get(0).name(),1,items.size());
-        status.accept("正在读取源文件并计算 SHA-256");
-        Offer offer=inspect(items.get(0).name(),items.get(0).source());
+        Offer offer=null;
+        if(exchange==null){
+            status.item(items.get(0).name(),1,items.size());
+            status.accept("正在读取源文件并计算 SHA-256");
+            offer=inspect(items.get(0).name(),items.get(0).source());
+        }
         status.accept("正在通过中继等待接收端加入房间");
         Socket outer=track(tunnel.join(endpoint,room,false,s->{
             try{track(s);}catch(IOException ignored){}
@@ -308,8 +344,12 @@ public final class Lan implements Closeable {
         DataInputStream in=new DataInputStream(new BufferedInputStream(socket.getInputStream()));
         DataOutputStream out=new DataOutputStream(socket.getOutputStream());
         if(socket.getSession().getLocalCertificates()==null)throw new IOException("无法提供本机身份，请检查设备证书");
-        out.writeInt(FILES);
+        out.writeInt(exchange!=null?SHARE:FILES);
         out.writeUTF(Nearby.label(name));
+        if(exchange!=null){
+            exchange.run(in,out,remote);
+            return null;
+        }
         out.writeInt(items.size());
         Result result=null;
         for(int i=0;i<items.size();i++){
@@ -350,7 +390,12 @@ public final class Lan implements Closeable {
         int kind=in.readInt();
         String name=Nearby.label(in.readUTF());
         status.sender("中继 · "+endpoint,fingerprint,name);
-        if(kind!=FILES)throw new IOException("中继模式仅支持文件传输");
+        if(kind==SHARE&&exchange!=null){
+            socket.setSoTimeout(WAIT_MS);
+            exchange.run(in,out,fingerprint);
+            return null;
+        }
+        if(kind!=FILES)throw new IOException("中继模式不支持该任务类型");
         int count=in.readInt();
         if(count<1||count>MAX_ITEMS)throw new IOException("批次大小无效");
         Result result=null;

@@ -3,9 +3,11 @@ function readPref(key,fallback){
  try{return JSON.parse(localStorage.getItem(key)??'null')??fallback}catch{return fallback}
 }
 let usbTarget=null,inboxPath='',draftText='',receivedText=''
-let groupPins=[],groupStates={},sharedList=[],sharedPin='',sharedTarget=null
-let relayHost=readPref('relayHost',''),relayRoom='',relayPeer=''
-let deviceGroups=readPref('deviceGroups',{})
+let groupPins=[],groupStates={},sharedList=[],sharedEntries=[],sharedPath='',sharedPin='',sharedTarget=null
+let relayHost=readPref('relayHost',''),relayRoom='',relayPeer='',relayP2p=readPref('relayP2p',true),relayStun=readPref('relayStun','')
+let deviceGroups=readPref('deviceGroups',{}),groupFilter=''
+let liveInfo=null,peerStatuses={},liveNotifications=[],remoteText='',newFolderName=''
+let replyDrafts={},autoSyncActive=false
 
 function destination(peer){
  return {host:peer.host,pin:peer.fingerprint,...(peer.port?{port:peer.port}:{})}
@@ -22,10 +24,28 @@ function setGroupTag(pin,tag){
  save('deviceGroups',deviceGroups)
 }
 
+function allGroupTags(){
+ const set=new Set()
+ pairs.forEach(p=>{const t=groupTag(p.fingerprint);if(t)set.add(t)})
+ return Array.from(set)
+}
+
 function randomRoom(){
  const bytes=new Uint8Array(16)
  crypto.getRandomValues(bytes)
  return Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('')
+}
+
+function extractUrl(text){
+ const m=String(text||'').match(/https?:\/\/[^\s<>"]+/)
+ return m?m[0]:''
+}
+
+function batteryBadge(pin){
+ const st=peerStatuses[pin]
+ if(!st)return ''
+ const pct=st.battery>=0?(st.battery+'%'+(st.charging?' ⚡':'')):'在线'
+ return '<span class="badge">在线 · '+esc(pct)+'</span>'
 }
 
 function collaborationBar(){
@@ -33,13 +53,30 @@ function collaborationBar(){
  html+=secondary('compose','发文字 / 剪贴板','doc',working)
  if(files.length&&!folderChosen&&pairs.length>1)
   html+=secondary('group','群发 ('+pairs.length+')','devices',working)
- if(selected&&paired(selected))
-  html+=secondary('shareBrowse','共享目录','folder',working)
+ if(selected&&paired(selected)){
+  html+=secondary('shareBrowse','远程文件','folder',working)
+  if(!liveInfo)html+=secondary('liveConnect','实时协同','wifi',working)
+ }
+ if(liveInfo){
+  html+=secondary('remotePad','遥控电脑','play')
+  html+=secondary('notifCenter','手机通知 ('+liveNotifications.length+')','history')
+  html+=batteryBadge(liveInfo.pin)
+ }
  if(selected?.port)
   html+='<span class="badge">USB 通道 · '+esc(selected.label)+'</span>'
  html+='</div>'
+ if(liveInfo){
+  const st=peerStatuses[liveInfo.pin]
+  const batt=st&&st.battery>=0?(' · 电量 '+st.battery+'%'+(st.charging?'（充电中）':'')):''
+  html+='<div class="panel"><div class="spread"><div><strong>实时协同已连接 · '+esc(liveInfo.peer)+'</strong>'+
+   meta('已启用双向加密实时通道'+batt+' · 剪贴板、通知与远控按单台授权生效')+'</div><div class="actions">'+
+   secondary('remotePad','触控板/键鼠','play')+secondary('notifCenter','通知 ('+liveNotifications.length+')','doc')+
+   secondary('cancel','断开协同','close')+'</div></div></div>'
+ }
  if(receivedText){
+  const url=extractUrl(receivedText)
   html+='<div class="panel"><div class="spread"><h3>收到的文字</h3><div class="actions">'+
+   (url?secondary('openReceivedUrl','打开链接','wifi'):'')+
    secondary('copyReceived','复制','check')+iconBtn('clearReceived','close','收起')+
    '</div></div><p class="terminal">'+esc(receivedText)+'</p></div>'
  }
@@ -58,7 +95,16 @@ function groupEditor(){
  if(!entry)return ''
  const current=groupTag(entry.fingerprint)
  const presets=['常用','办公','测试机']
- return '<label class="formline" for="devGroup">设备分组（仅本机分类）</label>'+
+ const caps=[
+  ['clipboard','自动同步剪贴板（实时协同期间）'],
+  ['notifications','实时同步手机通知与回复'],
+  ['remoteControl','允许该设备遥控本机键鼠/媒体/锁屏'],
+  ['remoteFiles','允许免确认浏览并读写已共享目录']
+ ]
+ return '<div class="panel" style="margin:10px 0">'+
+  caps.map(([cap,label])=>'<label class="toggle"><input type="checkbox" class="capToggle" data-cap="'+cap+'" '+(entry[cap]?'checked':'')+'>'+label+'</label>').join('')+
+  '</div>'+
+  '<label class="formline" for="devGroup">设备分组（仅本机分类）</label>'+
   '<input id="devGroup" maxlength="24" autocomplete="off" placeholder="例如：办公、测试机" value="'+esc(current)+'">'+
   '<div class="actions tools">'+presets.map((t,i)=>btn('presetGroup:'+i,t,'text')).join('')+
   (current?btn('presetGroup:-1','清除分组','text'):'')+'</div>'
@@ -66,10 +112,17 @@ function groupEditor(){
 
 function collaborationDialog(back){
  if(modal==='offer'&&incoming?.kind==='collabOffer'){
-  const label={list:'查看只读共享目录列表',get:'下载共享文件：'+(incoming.entry||''),sync:'同步共享目录顶层文件'}[incoming.action]||incoming.action
+  const label={
+   list:'查看只读共享目录列表',
+   browse:'浏览共享目录：/'+(incoming.entry||''),
+   get:'下载共享文件：'+(incoming.entry||''),
+   put:'上传文件到共享目录：'+(incoming.entry||''),
+   mkdir:'在共享目录新建文件夹：'+(incoming.entry||''),
+   sync:'同步共享目录顶层文件'
+  }[incoming.action]||incoming.action
   return ['共享目录请求',
    '<p>'+esc(incoming.peer)+' 请求 '+esc(label)+'</p>'+
-   meta('本次确认仅对当前请求生效。不会访问子目录或隐藏文件。')+
+   meta('本次确认仅对当前请求生效。不会访问共享目录之外的路径或隐藏文件。')+
    '<p class="fingerprint">SHA-256<br>'+esc(incoming.fingerprint)+'</p>',
    secondary('decline','拒绝')+mainBtn('accept','允许本次请求')]
  }
@@ -84,28 +137,71 @@ function collaborationDialog(back){
    back+mainBtn('sendDraft','发送文字','send',!selected||!draftText.trim())]
  }
  if(modal==='group'){
-  const list=pairs.map((p,i)=>{
+  const tags=allGroupTags()
+  const filterBar=tags.length?'<div class="actions tools">'+btn('groupFilter:-1','全部','text',{pressed:!groupFilter})+
+   tags.map((t,i)=>btn('groupFilter:'+i,esc(t),'text',{pressed:groupFilter===t})).join('')+'</div>':''
+  const shown=groupFilter?pairs.filter(p=>groupTag(p.fingerprint)===groupFilter):pairs
+  const list=shown.map(p=>{
    const checked=groupPins.includes(p.fingerprint)
    const tag=groupTag(p.fingerprint)
    return '<label class="toggle"><input type="checkbox" class="groupTarget" data-pin="'+esc(p.fingerprint)+'" '+(checked?'checked':'')+'>'+
     '<span class="grow"><strong>'+esc(p.label)+'</strong>'+(tag?' · '+esc(tag):'')+'<br><span class="small">'+esc(p.host)+'</span></span></label>'
   }).join('')
   return ['群发到多台已配对设备',
-   '<p>已选 '+files.length+' 个文件。将并行发送到所选设备，每台独立确认并显示各自回执。</p>'+
-   '<div class="panel">'+(list||blank('devices','请先配对至少一台设备'))+'</div>',
+   '<p>已选 '+files.length+' 个文件。将并行发送到所选设备，每台独立确认并显示各自回执。</p>'+filterBar+
+   '<div class="panel">'+(list||blank('devices','当前分组下没有已配对设备'))+'</div>',
    back+mainBtn('sendGroup','发送给 '+groupPins.length+' 台设备','send',!groupPins.length||!files.length)]
  }
  if(modal==='shareBrowse'){
   const peer=sharedTarget||pairs.find(p=>p.fingerprint===selected?.fingerprint)||pairs[0]
-  if(!peer)return ['共享目录','<p>请先完成双向配对，再浏览对方已开启的只读共享目录。</p>',mainBtn('close','完成')]
+  if(!peer)return ['远程文件浏览','<p>请先完成双向配对，再浏览对方已授权的共享目录。</p>',mainBtn('close','完成')]
   sharedTarget=peer
-  const rows=sharedList.length?sharedList.map((name,i)=>line('doc',name,'点击下载到本机收件箱','collabGet:'+i)).join('')
-   :blank('folder','点击「刷新列表」向对方请求查看共享目录')
-  return ['共享目录 · '+endpoint(peer),
-   '<p>对方需开启接收窗口并确认本次请求。同步仅拉取顶层文件，同名内容变化时保留两份。</p>'+
-   '<div class="actions tools">'+secondary('collabList','刷新列表','scan',working)+
-   secondary('collabSync','同步全部','down',working)+'</div>'+
+  const items=sharedEntries.length?sharedEntries:sharedList.map(name=>({name,dir:false,size:-1}))
+  const rows=items.length?items.map((item,i)=>item.dir
+   ?line('folder',item.name,'进入子目录','browseDir:'+i)
+   :line('doc',item.name,(item.size>=0?size(item.size)+' · ':'')+'点击下载到本机收件箱','collabGet:'+i)).join('')
+   :blank('folder','点击「浏览目录」向对方请求查看共享目录（支持多级子目录）')
+  const crumb='/'+sharedPath
+  return ['远程文件 · '+endpoint(peer),
+   '<p>当前路径：<code>'+esc(crumb)+'</code></p>'+
+   '<div class="actions tools">'+
+   (sharedPath?secondary('browseUp','返回上级','right',working):'')+
+   secondary('collabBrowse','浏览目录','scan',working)+
+   secondary('collabSync','同步顶层','down',working)+
+   (files.length&&!folderChosen?secondary('collabPut','上传已选文件','send',working):'')+
+   '</div>'+
+   '<div class="spread" style="gap:8px;margin-bottom:8px"><input id="newFolderName" maxlength="48" placeholder="新文件夹名称（需对方开启写入）" value="'+esc(newFolderName)+'">'+
+   secondary('collabMkdir','新建文件夹','plus',working)+'</div>'+
    '<div class="panel">'+rows+'</div>',
+   mainBtn('close','完成')]
+ }
+ if(modal==='remotePad'){
+  if(!liveInfo)return ['手机遥控电脑','<p>请先在首页选择已配对的电脑并点击「实时协同」，再使用触控板和键盘遥控。</p>',mainBtn('close','完成')]
+  return ['遥控 '+esc(liveInfo.peer),
+   '<p class="small">在下方触控区滑动移动指针，轻点左键；可发送文字、方向键、媒体与锁屏指令。</p>'+
+   '<div id="touchpad" class="touchpad" role="application" aria-label="远程触控板">在此区域拖动控制鼠标 · 轻点左键</div>'+
+   '<div class="actions tools">'+
+   secondary('rc:click','左键')+secondary('rc:rclick','右键')+secondary('rc:dclick','双击')+
+   secondary('rc:scrollUp','上滚')+secondary('rc:scrollDown','下滚')+'</div>'+
+   '<div class="spread" style="gap:8px;margin:8px 0"><input id="remoteText" maxlength="512" placeholder="输入文字发送到对方焦点处…" value="'+esc(remoteText)+'">'+
+   mainBtn('rcText','发送文字','send')+'</div>'+
+   '<div class="actions tools">'+
+   secondary('rck:enter','回车')+secondary('rck:backspace','退格')+secondary('rck:escape','Esc')+secondary('rck:tab','Tab')+
+   secondary('rck:up','↑')+secondary('rck:down','↓')+secondary('rck:left','←')+secondary('rck:right','→')+'</div>'+
+   '<div class="actions tools">'+
+   secondary('rcm:prev','上一曲')+secondary('rcm:play','播放/暂停')+secondary('rcm:next','下一曲')+
+   secondary('rcm:voldown','音量−')+secondary('rcm:volup','音量＋')+secondary('rcm:mute','静音')+secondary('rc:lock','锁屏')+'</div>',
+   mainBtn('close','关闭')]
+ }
+ if(modal==='notifCenter'){
+  const rows=liveNotifications.length?liveNotifications.map((n,i)=>{
+   const replyUi=n.canReply?'<div class="spread" style="gap:6px;margin-top:6px"><input class="replyInput" data-key="'+esc(n.key)+'" placeholder="输入回复…" value="'+esc(replyDrafts[n.key]||'')+'">'+
+    secondary('notifReply:'+i,'回复','send')+'</div>':''
+   return '<div class="panel" style="padding:12px;margin:8px 0"><div class="spread"><div><strong>'+esc(n.title||n.app)+'</strong>'+meta(n.app)+'</div>'+
+    secondary('notifDismiss:'+i,'清除','close')+'</div><p style="margin:6px 0">'+esc(n.text)+'</p>'+replyUi+'</div>'
+  }).join(''):blank('history','实时协同期间收到的手机通知会显示在这里（自动过滤验证码）')
+  return ['实时手机通知',
+   '<p class="small">仅显示手机白名单应用的公开通知。支持直接回复（如支持快速回复）或从手机通知栏清除。</p>'+rows,
    mainBtn('close','完成')]
  }
  if(modal==='relay'){
@@ -113,22 +209,25 @@ function collaborationDialog(back){
   const peer=pairs.find(p=>p.fingerprint===relayPeer)||pairs.find(p=>p.fingerprint===selected?.fingerprint)||pairs[0]
   relayPeer=peer.fingerprint
   if(!relayRoom)relayRoom=randomRoom()
-  return ['跨网络传送（自部署中继）',
-   '<p>外层 TLS 仅连接你自己的中继服务器，内层为已配对设备的端到端加密传输，中继无法读取内容。</p>'+
+  return ['跨网络传送（P2P 优先 + 自部署中继）',
+   '<p>优先尝试 P2P 直连，NAT 阻断时自动回退至你自部署的 TLS 中继；内层始终为已配对设备的端到端 mTLS。</p>'+
    '<label class="formline" for="relayPeer">已配对设备</label>'+
    '<select id="relayPeer">'+pairs.map(p=>'<option value="'+esc(p.fingerprint)+'" '+(p.fingerprint===relayPeer?'selected':'')+'>'+esc(p.label)+' · '+pinText(p.fingerprint)+'</option>').join('')+'</select>'+
    '<label class="formline" for="relayHost">中继服务器（域名:端口）</label>'+
    '<input id="relayHost" autocomplete="off" placeholder="relay.example.org:4433" value="'+esc(relayHost)+'">'+
    '<label class="formline" for="relayRoom">一次性 32 位房间码</label>'+
    '<input id="relayRoom" autocomplete="off" spellcheck="false" maxlength="32" value="'+esc(relayRoom)+'">'+
-   '<div class="actions tools">'+secondary('genRoom','换一个房间码','history')+secondary('copyRoom','复制房间码','doc')+'</div>'+
-   meta(files.length&&!folderChosen?'当前已选 '+files.length+' 个普通文件，可作为发送方。':'若要发送，请先在传送页选择普通文件；直接作为接收方无需选文件。'),
+   '<label class="toggle"><input type="checkbox" id="relayP2p" '+(relayP2p?'checked':'')+'>优先尝试 P2P 直连（失败自动回退中继）</label>'+
+   (relayP2p?'<label class="formline" for="relayStun">STUN 服务器（可选，用于公网映射）</label><input id="relayStun" autocomplete="off" placeholder="留空或填 stun.example.org" value="'+esc(relayStun)+'">':'')+
+   '<div class="actions tools">'+secondary('genRoom','换一个房间码','history')+secondary('copyRoom','复制房间码','doc')+
+   secondary('startRelayText','跨网发文字','doc',working||!draftText.trim())+secondary('startRelayBrowse','跨网浏览共享','folder',working)+'</div>'+
+   meta(files.length&&!folderChosen?'当前已选 '+files.length+' 个普通文件，可跨网发送。':'接收方无需选文件；若要跨网发文字请先在「发文字」填入内容。'),
    back+secondary('startRelayReceive','跨网接收','down',working)+mainBtn('startRelaySend','跨网发送','send',working||!files.length||folderChosen)]
  }
  return null
 }
 
-function collaborationAction(id,n){
+function collaborationAction(id,n,param=''){
  if(['windowsSettings','androidDevices','androidOptions'].includes(id)){
   if(working)notify('请先完成当前任务')
   else send(id)
@@ -149,6 +248,11 @@ function collaborationAction(id,n){
   if(receivedText)send('clipboardWrite',{text:receivedText})
   return true
  }
+ if(id==='openReceivedUrl'){
+  const url=extractUrl(receivedText)
+  if(url)send('openUrl',{url})
+  return true
+ }
  if(id==='clearReceived'){
   receivedText='';draw();return true
  }
@@ -165,8 +269,16 @@ function collaborationAction(id,n){
  if(id==='group'){
   if(working)return notify('请先完成当前任务'),true
   if(!files.length||folderChosen)return notify('群发请先选择普通文件'),true
+  groupFilter=''
   groupPins=pairs.map(p=>p.fingerprint)
   modal='group';draw();return true
+ }
+ if(id==='groupFilter'){
+  const tags=allGroupTags()
+  groupFilter=n<0?'':(tags[n]||'')
+  const shown=groupFilter?pairs.filter(p=>groupTag(p.fingerprint)===groupFilter):pairs
+  groupPins=shown.map(p=>p.fingerprint)
+  draw();return true
  }
  if(id==='sendGroup'){
   if(working||!groupPins.length||!files.length)return true
@@ -180,19 +292,87 @@ function collaborationAction(id,n){
   send('sendMany',{targets:targets.map(t=>({host:t.host,pin:t.pin})),background})
   return true
  }
+ if(id==='liveConnect'){
+  if(working||!selected||!paired(selected))return notify('请先选择一台已配对设备'),true
+  stopDiscovery();modal='';working=true;page=0;lastSource='';groupStates={}
+  task={received:false,direct:false,text:'正在连接实时协同通道…',name:'',count:1,index:1,delivered:0,peer:selected.label}
+  draw(true)
+  send('liveConnect',{...destination(selected),background})
+  return true
+ }
+ if(id==='remotePad'){
+  modal='remotePad';draw();return true
+ }
+ if(id==='notifCenter'){
+  modal='notifCenter';draw();return true
+ }
+ if(id==='rc'){
+  if(!liveInfo)return true
+  const map={click:{action:'click'},rclick:{action:'rclick'},dclick:{action:'dclick'},
+   scrollUp:{action:'scroll',dy:240},scrollDown:{action:'scroll',dy:-240},lock:{action:'lock'}}
+  if(map[param])send('liveSend',{data:{type:'control',...map[param]}})
+  return true
+ }
+ if(id==='rck'||id==='rcm'){
+  if(!liveInfo)return true
+  send('liveSend',{data:{type:'control',action:id==='rck'?'key':'media',key:param}})
+  return true
+ }
+ if(id==='rcText'){
+  if(!liveInfo||!remoteText)return true
+  send('liveSend',{data:{type:'control',action:'text',text:remoteText}})
+  remoteText='';draw();return true
+ }
+ if(id==='notifDismiss'||id==='notifReply'){
+  const item=liveNotifications[n]
+  if(!item||!liveInfo)return true
+  if(id==='notifDismiss'){
+   send('liveSend',{data:{type:'notificationAction',key:item.key,action:'dismiss'}})
+   liveNotifications.splice(n,1);draw();return true
+  }
+  const reply=(replyDrafts[item.key]||'').trim()
+  if(!reply)return notify('请输入回复内容'),true
+  send('liveSend',{data:{type:'notificationAction',key:item.key,action:'reply',text:reply}})
+  replyDrafts[item.key]='';notify('已发送回复');draw();return true
+ }
  if(id==='shareBrowse'){
   if(working)return notify('请先完成当前任务'),true
   sharedTarget=pairs.find(p=>p.fingerprint===selected?.fingerprint)||pairs[0]||null
-  if(sharedPin!==sharedTarget?.fingerprint)sharedList=[]
+  if(sharedPin!==sharedTarget?.fingerprint){sharedList=[];sharedEntries=[];sharedPath=''}
   modal='shareBrowse';draw();return true
  }
- if(id==='collabList'||id==='collabSync'||id==='collabGet'){
+ if(id==='browseDir'){
+  const items=sharedEntries.length?sharedEntries:[]
+  const dir=items[n]
+  if(!dir||!dir.dir)return true
+  sharedPath=sharedPath?(sharedPath+'/'+dir.name):dir.name
+  return collaborationAction('collabBrowse',0)
+ }
+ if(id==='browseUp'){
+  sharedPath=sharedPath.includes('/')?sharedPath.slice(0,sharedPath.lastIndexOf('/')):''
+  return collaborationAction('collabBrowse',0)
+ }
+ if(['collabBrowse','collabList','collabSync','collabGet','collabPut','collabMkdir'].includes(id)){
   if(working||!sharedTarget)return true
-  const action=id==='collabList'?'list':id==='collabSync'?'sync':'get'
-  const fileEntry=action==='get'?(sharedList[n]||''):''
-  if(action==='get'&&!fileEntry)return true
+  const action={collabBrowse:'browse',collabList:'list',collabSync:'sync',collabGet:'get',collabPut:'put',collabMkdir:'mkdir'}[id]
+  let fileEntry=sharedPath
+  if(action==='get'){
+   const items=sharedEntries.length?sharedEntries:sharedList.map(name=>({name,dir:false}))
+   const chosen=items[n]?.name||''
+   if(!chosen)return true
+   fileEntry=sharedPath?(sharedPath+'/'+chosen):chosen
+  }else if(action==='mkdir'){
+   const folder=newFolderName.trim()
+   if(!folder)return notify('请输入新文件夹名称'),true
+   fileEntry=sharedPath?(sharedPath+'/'+folder):folder
+   newFolderName=''
+  }else if(action==='list'||action==='sync'){
+   fileEntry=''
+  }else if(action==='put'){
+   if(!files.length||folderChosen)return notify('请先在首页选择普通文件'),true
+  }
   stopDiscovery();modal='';working=true;page=0;lastSource='';groupStates={}
-  task={received:action!=='list',direct:false,text:action==='list'?'正在请求共享目录列表…':action==='sync'?'正在同步共享目录…':'正在下载 '+fileEntry,name:fileEntry,count:1,index:1,delivered:0,peer:sharedTarget.label}
+  task={received:action==='get'||action==='sync',direct:false,text:'正在执行远程文件操作…',name:fileEntry,count:1,index:1,delivered:0,peer:sharedTarget.label}
   draw(true)
   send('collab',{host:sharedTarget.host,pin:sharedTarget.fingerprint,action,entry:fileEntry,background})
   return true
@@ -208,20 +388,25 @@ function collaborationAction(id,n){
   if(relayRoom)send('clipboardWrite',{text:relayRoom})
   return true
  }
- if(id==='startRelayReceive'||id==='startRelaySend'){
+ if(['startRelayReceive','startRelaySend','startRelayText','startRelayBrowse'].includes(id)){
   if(working)return true
   const endpointStr=relayHost.trim(),roomStr=relayRoom.trim().toLowerCase()
   const peer=pairs.find(p=>p.fingerprint===relayPeer)
   if(!peer)return notify('请选择已配对设备'),true
   if(!/^[A-Za-z0-9.-]{1,253}:[1-9][0-9]{0,4}$/.test(endpointStr))return notify('请输入有效的中继域名和端口，例如 relay.example.org:4433'),true
   if(!/^[0-9a-f]{32}$/.test(roomStr))return notify('请输入 32 位十六进制房间码'),true
-  const isRx=id==='startRelayReceive'
-  if(!isRx&&(!files.length||folderChosen))return notify('跨网发送请先选择普通文件'),true
-  save('relayHost',endpointStr)
+  if(id==='startRelaySend'&&(!files.length||folderChosen))return notify('跨网发送请先选择普通文件'),true
+  if(id==='startRelayText'&&!draftText.trim())return notify('请先在「发文字」填入内容'),true
+  save('relayHost',endpointStr);save('relayP2p',relayP2p);save('relayStun',relayStun.trim())
   stopDiscovery();modal='';working=true;page=0;lastSource='';groupStates={}
-  task={received:isRx,direct:false,text:isRx?'正在跨网等待发送端…':'正在通过中继发送…',name:isRx?'':files[0],count:isRx?1:files.length,index:1,delivered:0,peer:peer.label}
+  const isRx=id==='startRelayReceive'
+  task={received:isRx,direct:false,text:isRx?'正在跨网等待发送端…':'正在通过跨网通道连接…',name:isRx?'':(files[0]||''),count:isRx?1:Math.max(1,files.length),index:1,delivered:0,peer:peer.label}
   draw(true)
-  send(isRx?'relayReceive':'relaySend',{host:endpointStr,pin:peer.fingerprint,entry:roomStr,background})
+  const base={host:endpointStr,pin:peer.fingerprint,entry:roomStr,p2p:relayP2p,stun:relayStun.trim(),background}
+  if(id==='startRelayReceive')send('relayReceive',base)
+  else if(id==='startRelaySend')send('relaySend',base)
+  else if(id==='startRelayText')send('relaySendText',{...base,text:draftText})
+  else send('relayCollab',{...base,action:'browse',path:''})
   return true
  }
  if(id==='presetGroup'){
@@ -257,9 +442,39 @@ function collaborationEvent(m){
    receivedText=m.text||''
    return true
   case 'sharedFiles':
-   sharedList=m.names||[];sharedPin=m.pin||''
+   sharedList=m.names||[];sharedEntries=[];sharedPath='';sharedPin=m.pin||''
    sharedTarget=pairs.find(p=>p.fingerprint===sharedPin)||sharedTarget
    modal='shareBrowse'
+   return true
+  case 'sharedBrowse':
+   sharedEntries=m.entries||[];sharedPath=m.path||'';sharedPin=m.pin||''
+   sharedTarget=pairs.find(p=>p.fingerprint===sharedPin)||sharedTarget
+   modal='shareBrowse'
+   return true
+  case 'liveConnected':
+   liveInfo={pin:m.pin,peer:m.peer,capabilities:m.capabilities||{}}
+   if(task)task.text='实时协同已连接 · '+m.peer
+   notify('实时协同已连接 · '+m.peer)
+   return true
+  case 'liveDisconnected':
+   liveInfo=null
+   notify('实时协同已断开')
+   return true
+  case 'liveStatus':
+   if(m.pin&&m.data)peerStatuses[m.pin]=m.data
+   return true
+  case 'liveClipboard':
+   notify('已同步来自 '+m.peer+' 的剪贴板')
+   return false
+  case 'liveNotification':
+   if(m.data?.removed){
+    liveNotifications=liveNotifications.filter(n=>n.key!==m.data.key)
+   }else if(m.data){
+    liveNotifications=[m.data,...liveNotifications.filter(n=>n.key!==m.data.key)].slice(0,50)
+   }
+   return true
+  case 'autoSyncState':
+   autoSyncActive=!!m.enabled
    return true
   case 'groupStatus':
    if(groupStates[m.pin])groupStates[m.pin].text=m.text
@@ -286,6 +501,10 @@ document.addEventListener('input',e=>{
  }
  if(e.target.id==='relayHost')relayHost=e.target.value
  if(e.target.id==='relayRoom')relayRoom=e.target.value
+ if(e.target.id==='relayStun')relayStun=e.target.value
+ if(e.target.id==='remoteText')remoteText=e.target.value
+ if(e.target.id==='newFolderName')newFolderName=e.target.value
+ if(e.target.classList?.contains('replyInput'))replyDrafts[e.target.dataset.key]=e.target.value
  if(e.target.id==='devGroup'&&entry)setGroupTag(entry.fingerprint,e.target.value)
 })
 
@@ -296,5 +515,35 @@ document.addEventListener('change',e=>{
   else groupPins=groupPins.filter(x=>x!==pin)
   draw()
  }
+ if(e.target.classList?.contains('capToggle')&&entry){
+  const cap=e.target.dataset.cap,enabled=e.target.checked
+  entry[cap]=enabled
+  send('pairCapability',{pin:entry.fingerprint,capability:cap,enabled})
+ }
  if(e.target.id==='relayPeer'){relayPeer=e.target.value;draw()}
+ if(e.target.id==='relayP2p'){relayP2p=e.target.checked;draw()}
+})
+
+// Pointer-based touchpad events for Phone -> PC remote control.
+let padLast=null,padMoved=false,padTimer=0
+document.addEventListener('pointerdown',e=>{
+ if(e.target.id!=='touchpad'||!liveInfo)return
+ padLast={x:e.clientX,y:e.clientY};padMoved=false
+ e.target.setPointerCapture?.(e.pointerId)
+})
+document.addEventListener('pointermove',e=>{
+ if(!padLast||e.target.id!=='touchpad'||!liveInfo)return
+ const dx=Math.round((e.clientX-padLast.x)*1.8),dy=Math.round((e.clientY-padLast.y)*1.8)
+ if(Math.abs(dx)+Math.abs(dy)<2)return
+ padMoved=true;padLast={x:e.clientX,y:e.clientY}
+ const now=Date.now()
+ if(now-padTimer>=16){
+  padTimer=now
+  send('liveSend',{data:{type:'control',action:'move',dx,dy}})
+ }
+})
+document.addEventListener('pointerup',e=>{
+ if(!padLast||e.target.id!=='touchpad')return
+ if(!padMoved&&liveInfo)send('liveSend',{data:{type:'control',action:'click'}})
+ padLast=null
 })

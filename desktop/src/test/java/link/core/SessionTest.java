@@ -291,4 +291,126 @@ public class SessionTest {
             relayPool.shutdownNow();
         }
     }
+
+    @Test public void liveSessionSyncsClipboardNotificationsControlAndPermissions() throws Exception {
+        pair();
+        // Grant clipboard, notifications, and remoteControl on receiver for alice.
+        for(String cap:List.of("clipboard","notifications","remoteControl")){
+            JsonObject grant=new JsonObject();
+            grant.addProperty("cmd","pairCapability");grant.addProperty("pin",alice.fingerprint());
+            grant.addProperty("capability",cap);grant.addProperty("enabled",true);
+            right.handle(grant,List.of());b.await("pairs");
+        }
+        listen();
+        JsonObject conn=new JsonObject();
+        conn.addProperty("cmd","liveConnect");conn.addProperty("host",HOST);conn.addProperty("pin",bob.fingerprint());
+        left.handle(conn,List.of());
+        a.await("liveConnected");b.await("liveConnected");
+
+        // Clipboard sync + echo suppression.
+        JsonObject clip=new JsonObject();clip.addProperty("type","clipboard");clip.addProperty("text","实时剪贴板 123");
+        left.sendLive(clip);
+        assertEquals("实时剪贴板 123",b.await("liveClipboard").get("text").getAsString());
+
+        // Phone notification -> PC, and PC reply -> Phone.
+        JsonObject notif=new JsonObject();
+        notif.addProperty("type","notification");notif.addProperty("key","k1");
+        notif.addProperty("app","org.chat");notif.addProperty("title","张三");
+        notif.addProperty("text","晚上见");notif.addProperty("canReply",true);notif.addProperty("removed",false);
+        left.sendLive(notif);
+        assertEquals("晚上见",b.await("liveNotification").getAsJsonObject("data").get("text").getAsString());
+
+        // Phone -> PC remote control.
+        JsonObject ctrl=new JsonObject();
+        ctrl.addProperty("type","control");ctrl.addProperty("action","key");ctrl.addProperty("key","play");
+        left.sendLive(ctrl);
+        assertEquals("play",b.await("liveControl").getAsJsonObject("data").get("key").getAsString());
+
+        // Battery status.
+        JsonObject st=new JsonObject();st.addProperty("type","status");st.addProperty("battery",77);st.addProperty("charging",true);
+        left.sendLive(st);
+        assertEquals(77,b.await("liveStatus").getAsJsonObject("data").get("battery").getAsInt());
+
+        left.cancel();right.cancel();
+        ended();
+    }
+
+    @Test public void multiLevelRemoteBrowseUploadMkdirAndFolderSync() throws Exception {
+        pair();
+        JsonObject grant=new JsonObject();
+        grant.addProperty("cmd","pairCapability");grant.addProperty("pin",alice.fingerprint());
+        grant.addProperty("capability","remoteFiles");grant.addProperty("enabled",true);
+        right.handle(grant,List.of());b.await("pairs");
+
+        Path shared=Files.createDirectory(root.resolve("rshare"));
+        Path sub=Files.createDirectory(shared.resolve("docs"));
+        Files.writeString(sub.resolve("manual.txt"),"nested content");
+        right.share(FolderArchive.local(shared));
+        right.shareWritable(shared);
+
+        // Browse root -> sees docs directory.
+        listen();
+        JsonObject m=new JsonObject();
+        m.addProperty("cmd","collab");m.addProperty("host",HOST);m.addProperty("pin",bob.fingerprint());
+        m.addProperty("action","browse");m.addProperty("entry","");
+        left.handle(m,List.of());
+        JsonObject br=a.await("sharedBrowse");
+        assertEquals("docs",br.getAsJsonArray("entries").get(0).getAsJsonObject().get("name").getAsString());
+        assertTrue(br.getAsJsonArray("entries").get(0).getAsJsonObject().get("dir").getAsBoolean());
+        ended();
+
+        // Download nested file docs/manual.txt.
+        listen();
+        m.addProperty("action","get");m.addProperty("entry","docs/manual.txt");
+        left.handle(m,List.of());
+        assertEquals("SAVED",a.await("result").get("state").getAsString());
+        ended();
+        assertEquals("nested content",Files.readString(root.resolve("sent/manual.txt")));
+
+        // Mkdir + upload into shared directory (write actions still require per-action consent).
+        listen();
+        m.addProperty("action","mkdir");m.addProperty("entry","uploads");
+        left.handle(m,List.of());
+        allow("collabOffer",true);
+        ended();
+        assertTrue(Files.isDirectory(shared.resolve("uploads")));
+
+        listen();
+        m.addProperty("action","put");m.addProperty("entry","uploads");
+        left.handle(m,List.of(new Item("up.txt",()->new ByteArrayInputStream("uploaded!".getBytes(StandardCharsets.UTF_8)))));
+        allow("collabOffer",true);
+        assertEquals("DELIVERED",a.await("result").get("state").getAsString());
+        ended();
+        assertEquals("uploaded!",Files.readString(shared.resolve("uploads/up.txt")));
+
+        // FolderSync detects new file and suppresses echo hash.
+        CompletableFuture<String> changed=new CompletableFuture<>();
+        try(FolderSync sync=new FolderSync(shared,(p,h)->changed.complete(p.getFileName().toString()))){
+            byte[] echoBytes="echo-test".getBytes(StandardCharsets.UTF_8);
+            String echoHash=Transfer.inspect("echo.txt",()->new ByteArrayInputStream(echoBytes)).sha256();
+            sync.markReceived(echoHash);
+            Files.write(shared.resolve("echo.txt"),echoBytes);
+            Files.writeString(shared.resolve("fresh.txt"),"brand-new");
+            assertEquals("fresh.txt",changed.get(5,TimeUnit.SECONDS));
+        }
+    }
+
+    @Test public void stunBindingRequestAndResponseDecoding() throws Exception {
+        byte[] txId=new byte[12];
+        new Random(7).nextBytes(txId);
+        byte[] req=HolePunch.buildBindingRequest(txId);
+        assertEquals(20,req.length);
+        // Build RFC 5389 XOR-MAPPED-ADDRESS response for 203.0.113.45:54321.
+        int magic=HolePunch.MAGIC_COOKIE;
+        int xPort=54321^(magic>>>16);
+        int rawIp=(203<<24)|(0<<16)|(113<<8)|45;
+        int xIp=rawIp^magic;
+        java.nio.ByteBuffer resp=java.nio.ByteBuffer.allocate(32);
+        resp.putShort((short)0x0101);resp.putShort((short)12);resp.putInt(magic);resp.put(txId);
+        resp.putShort((short)0x0020);resp.putShort((short)8);resp.put((byte)0);resp.put((byte)1);
+        resp.putShort((short)xPort);resp.putInt(xIp);
+        HolePunch.PublicEndpoint ep=HolePunch.parseBindingResponse(resp.array(),32,txId);
+        assertEquals("203.0.113.45",ep.ip());
+        assertEquals(54321,ep.port());
+    }
 }

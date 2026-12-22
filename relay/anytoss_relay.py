@@ -14,14 +14,16 @@ import time
 from dataclasses import dataclass, field
 
 
-HEADER_RE = re.compile(rb"^AT1([RS])([0-9a-f]{32})$")
+HEADER_RE = re.compile(rb"^AT([12])([RS])([0-9a-f]{32})$")
 
 
 @dataclass
 class Slot:
+    version: bytes
     role: bytes
     reader: asyncio.StreamReader
     writer: asyncio.StreamWriter
+    candidate: bytes = b""
     matched: asyncio.Event = field(default_factory=asyncio.Event)
     peer: tuple[asyncio.StreamReader, asyncio.StreamWriter] | None = None
     created: float = field(default_factory=time.monotonic)
@@ -93,7 +95,18 @@ class RelayServer:
             if not m:
                 await self._reject(writer)
                 return
-            role, room = m.group(1), m.group(2)
+            version, role, room = m.group(1), m.group(2), m.group(3)
+            candidate = b""
+            if version == b"2":
+                try:
+                    line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                except (OSError, asyncio.TimeoutError):
+                    await self._reject(writer)
+                    return
+                if not line.endswith(b"\n") or len(line) > 256:
+                    await self._reject(writer)
+                    return
+                candidate = line.strip()
             now = time.monotonic()
             self._prune_used(now)
             if room in self.used_rooms:
@@ -102,7 +115,7 @@ class RelayServer:
 
             existing = self.waiting.get(room)
             if existing is not None:
-                if existing.role == role:
+                if existing.role == role or existing.version != version:
                     await self._reject(writer)
                     return
                 # Pair immediately and burn the room id so it cannot be reused.
@@ -111,8 +124,12 @@ class RelayServer:
                 existing.peer = (reader, writer)
                 existing.matched.set()
                 try:
-                    writer.write(b"+")
-                    existing.writer.write(b"+")
+                    if version == b"2":
+                        writer.write(b"+" + existing.candidate + b"\n")
+                        existing.writer.write(b"+" + candidate + b"\n")
+                    else:
+                        writer.write(b"+")
+                        existing.writer.write(b"+")
                     await asyncio.wait_for(asyncio.gather(writer.drain(), existing.writer.drain()), timeout=10.0)
                 except (OSError, asyncio.TimeoutError):
                     await self._close(writer)
@@ -130,7 +147,7 @@ class RelayServer:
                 await self._reject(writer)
                 return
 
-            slot = Slot(role=role, reader=reader, writer=writer)
+            slot = Slot(version=version, role=role, reader=reader, writer=writer, candidate=candidate)
             self.waiting[room] = slot
             try:
                 await asyncio.wait_for(slot.matched.wait(), timeout=self.wait_timeout)

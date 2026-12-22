@@ -189,6 +189,7 @@ h2{font-size:15px}
 .app .formline{display:block;font-weight:600;margin:14px 0 6px;font-size:13px}
 input:not([type=checkbox]),select{width:100%;border:1px solid var(--rule);background:var(--canvas);color:var(--fg);border-radius:12px;min-height:48px;padding:0 13px;font:inherit;font-size:16px;outline-color:var(--accent)}
 textarea{width:100%;border:1px solid var(--rule);background:var(--canvas);color:var(--fg);border-radius:12px;padding:10px 13px;font:inherit;font-size:15px;outline-color:var(--accent);resize:vertical;min-height:96px}
+.touchpad{height:168px;border:1px dashed var(--accent);border-radius:14px;background:var(--hero);display:grid;place-items:center;text-align:center;color:var(--muted);font-size:13px;touch-action:none;user-select:none;cursor:crosshair;margin:10px 0}
 input[type=checkbox]{accent-color:var(--primary);width:19px;height:19px;flex:none}
 .toggle{display:flex;align-items:center;gap:10px;min-height:48px;cursor:pointer}
 .pin{display:block;letter-spacing:.025em;color:var(--fg);font:600 clamp(16px,3vw,20px)/1.65 Consolas,monospace;word-break:break-all;user-select:text}

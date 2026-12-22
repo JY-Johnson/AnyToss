@@ -30,7 +30,7 @@ class Tests(unittest.TestCase):
         self.apk = self.folder / "安卓样例.apk"
         self.apk.write_bytes(APK)
         self.cfg = dict(enabled=True, expires=int(time.time()) + 600,
-                        devices={"平板": PIN}, folders={"发件": str(self.folder)},
+                        devices={"平板": PIN}, pull_devices={"手机": PIN}, folders={"发件": str(self.folder)},
                         tests={"真机": dict(serial="test-serial", package="org.sample", marker="主页",
                                          actions=list(m.ACTIONS), sha256=HASH, certificate=CERT)})
         self.save()
@@ -54,6 +54,14 @@ class Tests(unittest.TestCase):
         guard()
         args = list(map(str, args))
         self.calls.append(args)
+        if "pull-list" in args:
+            return 0, b"ITEM photo.jpg\nITEM note.txt\n"
+        if "pull-get" in args:
+            dest = Path(args[-1])
+            out = dest / "photo.jpg"
+            out.write_bytes(b"pulled-bytes")
+            h = hashlib.sha256(b"pulled-bytes").hexdigest().encode()
+            return 0, str(out).encode() + b"\nSHA-256 " + h + b"\n"
         if "send" in args:
             self.assertEqual(args[-3:-1], ["192.168.31.230", PIN])
             self.assertEqual(Path(args[-1]).read_bytes(), APK)
@@ -70,6 +78,8 @@ class Tests(unittest.TestCase):
             return 0, b"Success"
         if cmd.startswith("shell am start -W "):
             return 0, b"Status: ok"
+        if cmd.startswith("shell input "):
+            return 0, b""
         if cmd == "exec-out screencap -p":
             return 0, b"\x89PNG\r\n\x1a\nfakeIEND"
         responses = {"get-state": "device", "shell dumpsys window policy": "showing=true" if self.locked else "showing=false",
@@ -110,7 +120,7 @@ class Tests(unittest.TestCase):
         data = [json.loads(line)["result"] for line in result.stdout.splitlines()]
         self.assertEqual(len(data), 3)
         self.assertEqual(data[0]["protocolVersion"], "2025-06-18")
-        self.assertEqual(len(data[1]["tools"]), 7)
+        self.assertEqual(len(data[1]["tools"]), len(m.TOOLS))
         self.assertEqual(json.loads(data[2]["content"][0]["text"])["recipients"], ["平板"])
         self.assertNotIn(PIN.encode(), result.stdout)
         self.assertNotIn(b"test-serial", result.stdout)
@@ -183,7 +193,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(result["status"], "passed")
         self.assertEqual(result["home"], "marker_verified")
         self.assertTrue(self.installed)
-        self.assertEqual(len(list((self.policy.parent / "evidence").glob("*/*"))), 2)
+        self.assertEqual(len(list((self.policy.parent / "evidence").glob("*/*"))), 4)
         self.assertNotIn("sensitive logs", (self.policy.parent / "audit.jsonl").read_text(encoding="utf8"))
         self.assertRaises(m.Denied, self.run_plan, plan)
         self.assertEqual(self.run_plan(self.plan())["installation"], "already_installed_verified")
@@ -220,6 +230,26 @@ class Tests(unittest.TestCase):
         self.ref = self.s.call("files_list", dict(folder="发件"))["items"][0]["file"]
         self.assertRaises(m.Denied, self.plan)
         self.assertFalse(self.installed)
+
+    def test_pull_ui_act_ping_and_html_report(self):
+        listed = self.s.call("files_pull", dict(device="手机", action="list", remote_file=""))
+        self.assertEqual(listed["items"], ["photo.jpg", "note.txt"])
+        got = self.s.call("files_pull", dict(device="手机", action="get", remote_file="photo.jpg"))
+        self.assertEqual(got["name"], "photo.jpg")
+        self.assertEqual(Path(got["saved"]).read_bytes(), b"pulled-bytes")
+        self.assertRaises(m.Denied, self.s.call, "files_pull", dict(device="手机", action="get", remote_file="../secret.txt"))
+        act = self.s.call("ui_act", dict(device="真机", action="tap", value="120,240"))
+        self.assertEqual(act["status"], "executed")
+        self.assertRaises(m.Denied, self.s.call, "ui_act", dict(device="真机", action="key", value="power"))
+        ping = self.s.call("devices_ping", {})
+        self.assertIn("平板", ping["devices"])
+        task = self.s.call("test_run", dict(plan=self.plan()))["task"]
+        status = self.wait(task)
+        self.assertEqual(status["state"], "completed")
+        ev = self.policy.parent / "evidence" / task
+        self.assertTrue((ev / status["reportHtml"]).is_file())
+        self.assertTrue((ev / status["reportMd"]).is_file())
+        self.assertIn("org.sample", (ev / status["reportHtml"]).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

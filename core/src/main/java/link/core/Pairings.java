@@ -6,8 +6,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 
-/** Only the authenticated pairing exchange can add an identity. Permission is a separate local choice. */
+/** Only the authenticated pairing exchange can add an identity. Permissions are separate local choices. */
 final class Pairings {
+    static final Set<String> CAPABILITIES = Set.of("automatic","clipboard","notifications","remoteControl","remoteFiles");
     private final Path file;
     private JsonObject saved=new JsonObject();
     private boolean unreadable;
@@ -25,27 +26,44 @@ final class Pairings {
                 Lan.address(entry.get("host").getAsString());
                 entry.get("label").getAsString();
                 entry.get("automatic").getAsBoolean();
+                for(String cap:CAPABILITIES){
+                    if(entry.has(cap))entry.get(cap).getAsBoolean();
+                }
             }
             saved=records;
         }catch(Exception bad){unreadable=true;}
     }
     synchronized JsonArray list(){
         JsonArray a=new JsonArray();
-        for(String id:saved.keySet())a.add(saved.get(id).deepCopy());
+        for(String id:saved.keySet()){
+            JsonObject copy=saved.get(id).getAsJsonObject().deepCopy();
+            for(String cap:CAPABILITIES)if(!copy.has(cap))copy.addProperty(cap,false);
+            a.add(copy);
+        }
         return a;
     }
     synchronized boolean automatic(String id){
-        return id!=null&&saved.has(id)&&saved.getAsJsonObject(id).get("automatic").getAsBoolean();
+        return allowed(id,"automatic");
+    }
+    synchronized boolean allowed(String id,String capability){
+        if(id==null||!CAPABILITIES.contains(capability)||!saved.has(id))return false;
+        JsonObject entry=saved.getAsJsonObject(id);
+        return entry.has(capability)&&entry.get(capability).getAsBoolean();
     }
     synchronized String name(String id) throws IOException {
         if(!saved.has(id))throw new IOException("对方尚未配对或已被移除");
         return saved.getAsJsonObject(id).get("label").getAsString();
     }
+    synchronized String host(String id) throws IOException {
+        if(!saved.has(id))throw new IOException("对方尚未配对或已被移除");
+        return saved.getAsJsonObject(id).get("host").getAsString();
+    }
     synchronized void add(String host,String id,String name) throws IOException {
         if(!saved.has(id)&&saved.size()>=50)throw new IOException("已配对 50 台设备，请先移除不用的设备");
-        JsonObject peer=new JsonObject();
+        JsonObject peer=saved.has(id)?saved.getAsJsonObject(id).deepCopy():new JsonObject();
         peer.addProperty("host",host);peer.addProperty("fingerprint",id);
-        peer.addProperty("label",Nearby.label(name));peer.addProperty("automatic",false);
+        peer.addProperty("label",Nearby.label(name));
+        for(String cap:CAPABILITIES)if(!peer.has(cap))peer.addProperty(cap,false);
         JsonObject next=saved.deepCopy();
         next.add(id,peer);
         write(next);
@@ -57,8 +75,15 @@ final class Pairings {
         else next.getAsJsonObject(id).addProperty("automatic",automatic);
         write(next);
     }
+    synchronized void setPermission(String id,String capability,boolean enabled) throws IOException {
+        if(!CAPABILITIES.contains(capability))throw new IOException("未知权限项");
+        if(!saved.has(id))throw new IOException("设备未配对");
+        JsonObject next=saved.deepCopy();
+        next.getAsJsonObject(id).addProperty(capability,enabled);
+        write(next);
+    }
     private void write(JsonObject next) throws IOException {
-        if(unreadable)throw new IOException("配对数据不可读，自动接收已停用");
+        if(unreadable)throw new IOException("配对数据不可读，自动权限已停用");
         if(file!=null){
             Files.createDirectories(file.getParent());
             Path tmp=Files.createTempFile(file.getParent(),"pairs-",".tmp");

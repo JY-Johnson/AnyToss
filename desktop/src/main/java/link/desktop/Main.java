@@ -1,6 +1,8 @@
 package link.desktop;
 
 import link.core.Lan;
+import link.core.SharedFiles;
+import link.core.Transfer;
 import link.core.Transfer.Result;
 import java.io.*;
 import java.nio.file.*;
@@ -84,6 +86,31 @@ public final class Main {
                 if (!Files.isRegularFile(source)) throw new IOException("请选择普通文件");
                 result = session.send(args[1], Lan.PORT, args[2], source.getFileName().toString(),
                         () -> Files.newInputStream(source), System.out::println);
+            } else if (args.length == 5 && args[0].equals("pull-list")) {
+                String pass = System.getenv("ANYTOSS_ID_PASS");
+                Lan.Identity id = (pass != null && !pass.isEmpty()) ? loadIdentity(Path.of(args[3]), pass) : identity();
+                java.util.List<String> names = new java.util.ArrayList<>();
+                session.pullFiles(args[1], Lan.PORT, args[2], id, "AnyToss-Agent",
+                        (in, out, peer) -> names.addAll(SharedFiles.fetch(in, out, peer, Path.of(args[4]), "list", "", System.out::println)),
+                        System.out::println);
+                for (String n : names) System.out.println("ITEM " + n);
+                return 0;
+            } else if (args.length == 6 && args[0].equals("pull-get")) {
+                String pass = System.getenv("ANYTOSS_ID_PASS");
+                Lan.Identity id = (pass != null && !pass.isEmpty()) ? loadIdentity(Path.of(args[3]), pass) : identity();
+                Path destDir = Path.of(args[5]).toAbsolutePath().normalize();
+                Files.createDirectories(destDir);
+                final Transfer.Result[] got = new Transfer.Result[1];
+                session.pullFiles(args[1], Lan.PORT, args[2], id, "AnyToss-Agent",
+                        (in, out, peer) -> SharedFiles.fetch(in, out, peer, destDir, "get", args[4], new Transfer.Observer() {
+                            public void accept(String s) { System.out.println(s); }
+                            public void result(Result r) { got[0] = r; }
+                        }),
+                        System.out::println);
+                if (got[0] == null || got[0].state() != Transfer.State.SAVED) return 1;
+                System.out.println(got[0].file());
+                System.out.println("SHA-256 " + got[0].offer().sha256());
+                return 0;
             } else {
                 System.out.println("""
                         AnyToss · 随传

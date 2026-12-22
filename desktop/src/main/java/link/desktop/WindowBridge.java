@@ -48,11 +48,25 @@ final class WindowBridge {
                     JsonObject request=JsonParser.parseString(line).getAsJsonObject();
                     if("shareDirectory".equals(request.get("cmd").getAsString())){
                         String dir=request.get("path").getAsString();
-                        client.share(dir.isEmpty()?null:FolderArchive.local(Path.of(dir)));
+                        Path p=dir.isEmpty()?null:Path.of(dir);
+                        client.share(p==null?null:FolderArchive.local(p));
+                        client.shareWritable(p);
+                        continue;
+                    }
+                    if("autoSync".equals(request.get("cmd").getAsString())){
+                        String dir=request.has("path")&&!request.get("path").isJsonNull()?request.get("path").getAsString():"";
+                        if(dir.isEmpty())client.stopAutoSync();
+                        else client.enableAutoSync(Path.of(dir),request.get("pin").getAsString());
                         continue;
                     }
                     if("collab".equals(request.get("cmd").getAsString())){
-                        client.handle(request,Collections.emptyList());continue;
+                        List<Transfer.Item> upload=new ArrayList<>();
+                        if(request.has("files")) for(JsonElement item:request.getAsJsonArray("files")){
+                            Path path=Path.of(item.getAsString());
+                            if(Files.isRegularFile(path,LinkOption.NOFOLLOW_LINKS))
+                                upload.add(new Transfer.Item(path.getFileName().toString(),()->Files.newInputStream(path,LinkOption.NOFOLLOW_LINKS)));
+                        }
+                        client.handle(request,upload);continue;
                     }
                     if(request.get("cmd").getAsString().startsWith("update")){
                         updates.handle(request);

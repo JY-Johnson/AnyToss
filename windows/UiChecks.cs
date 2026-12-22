@@ -75,8 +75,18 @@ sealed partial class TossWindow {
             if(!document.querySelector('#relayHost')||!document.querySelector('#relayRoom')?.value.match(/^[0-9a-f]{32}$/))return 'relay modal'
             activate('close')
             activate('shareBrowse')
-            if(!has('collabList')||!has('collabSync'))return 'share modal'
+            if(!has('collabBrowse')||!has('collabSync'))return 'share modal'
             activate('close')
+            onHost({kind:'liveConnected',pin:'a'.repeat(64),peer:'测试设备',capabilities:{remoteControl:true}})
+            onHost({kind:'liveStatus',pin:'a'.repeat(64),data:{battery:88,charging:true}})
+            onHost({kind:'liveNotification',pin:'a'.repeat(64),data:{key:'k1',app:'org.chat',title:'消息',text:'你好',canReply:true,removed:false}})
+            activate('remotePad')
+            if(!document.querySelector('#touchpad')||!has('rc:lock'))return 'remote pad'
+            activate('close')
+            activate('notifCenter')
+            if(!document.querySelector('.replyInput')||!has('notifDismiss:0'))return 'notif center'
+            activate('close')
+            onHost({kind:'liveDisconnected',pin:'a'.repeat(64),peer:'测试设备'})
             onHost({kind:'collabOffer',id:'cid',action:'list',entry:'',peer:'测试设备',fingerprint:'a'.repeat(64)})
             if(modal!=='offer'||!document.querySelector('.sheet').textContent.includes('共享目录请求'))return 'collab offer'
             onHost({kind:'dismiss'})
@@ -86,7 +96,7 @@ sealed partial class TossWindow {
             if(window.AnyTossI18n.get()!=='zh')return 'i18n zh'
             pairs=previous;draw()
             return true
-            ""","Windows settings, Android tools, text, group, relay, share and i18n");
+            ""","Windows settings, Android tools, text, group, relay, share, live sync, remote pad, notifications and i18n");
         await AssertJs("""
             activate('page:4')
             if(!document.querySelector('#autoCheck').checked||document.querySelector('#autoDownload').checked)return 'update defaults'

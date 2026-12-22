@@ -333,7 +333,7 @@ function start(received,pairing=false){
 }
 function activate(cmd){
  const [id,param]=cmd.split(':'),n=Number(param)
- if(collaborationAction(id,n))return
+ if(collaborationAction(id,n,param))return
  if(['pairPrompt','pair','manage','toggleAuto','removePair','clearParts','clearConfirmed'].includes(id)&&(working||picking))return notify('请先完成当前任务')
  if(picking&&['code','receive','listen','confirm','send','photo','codeImage'].includes(id))return notify('正在读取，请稍候')
  if(['near','scan','send','listen','pick','confirm','manual','receive','use','target','found','inbox','remove'].includes(id)&&working){

@@ -21,9 +21,15 @@ public final class Client implements Closeable {
     private long remaining;
     private boolean textOnly;
     private volatile FolderArchive.Directory shared;
+    private volatile Path sharedWritable;
     public void share(FolderArchive.Directory directory){shared=directory;}
-    private volatile Lan.Tunnel relayTunnel=Relay::join;
-    void relayTunnel(Lan.Tunnel tunnel){relayTunnel=tunnel==null?Relay::join:tunnel;}
+    public void shareWritable(Path path){sharedWritable=path;}
+    private volatile Lan.Tunnel relayTunnel;
+    void relayTunnel(Lan.Tunnel tunnel){relayTunnel=tunnel;}
+    private volatile LiveSession activeLive;
+    private volatile String livePeerPin;
+    private volatile FolderSync folderSync;
+    private volatile String lastClipboardHash="";
     private final Path inbox;
     private final String label;
     private final Gson gson = new Gson();
@@ -243,6 +249,117 @@ public final class Client implements Closeable {
         });
     }
 
+    private void runLive(DataInputStream in,DataOutputStream out,String pin,String peerName,boolean server) throws IOException {
+        if(server){
+            out.writeByte(ACCEPT);
+            out.flush();
+        }
+        LiveSession live=new LiveSession(in,out);
+        activeLive=live;
+        livePeerPin=pin;
+        event("liveConnected","pin",pin,"peer",peerName,"capabilities",liveCaps(pin));
+        try{
+            live.run(msg->handleLiveIncoming(pin,peerName,msg));
+        }finally{
+            activeLive=null;
+            livePeerPin=null;
+            event("liveDisconnected","pin",pin,"peer",peerName);
+        }
+    }
+
+    private JsonObject liveCaps(String pin){
+        JsonObject caps=new JsonObject();
+        for(String cap:Pairings.CAPABILITIES)caps.addProperty(cap,pairs.allowed(pin,cap));
+        return caps;
+    }
+
+    private void handleLiveIncoming(String pin,String peerName,JsonObject msg){
+        String type=msg.has("type")?msg.get("type").getAsString():"";
+        switch(type){
+            case "status" -> event("liveStatus","pin",pin,"peer",peerName,"data",msg);
+            case "clipboard" -> {
+                if(!pairs.allowed(pin,"clipboard"))return;
+                String text=msg.has("text")?msg.get("text").getAsString():"";
+                if(text.isEmpty()||text.length()>65536)return;
+                String hash=hex(digest().digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                if(hash.equals(lastClipboardHash))return;
+                lastClipboardHash=hash;
+                event("liveClipboard","pin",pin,"peer",peerName,"text",text,"hash",hash);
+            }
+            case "notification" -> {
+                if(!pairs.allowed(pin,"notifications"))return;
+                event("liveNotification","pin",pin,"peer",peerName,"data",msg);
+            }
+            case "notificationAction" -> {
+                if(!pairs.allowed(pin,"notifications"))return;
+                event("liveNotificationAction","pin",pin,"peer",peerName,"data",msg);
+            }
+            case "control" -> {
+                if(!pairs.allowed(pin,"remoteControl"))return;
+                event("liveControl","pin",pin,"peer",peerName,"data",msg);
+            }
+            case "syncSignal" -> {
+                if(!pairs.allowed(pin,"remoteFiles"))return;
+                event("liveSyncSignal","pin",pin,"peer",peerName,"data",msg);
+            }
+        }
+    }
+
+    public void sendLive(JsonObject msg){
+        LiveSession live=activeLive;
+        if(live==null)return;
+        String type=msg.has("type")?msg.get("type").getAsString():"";
+        if("clipboard".equals(type)&&msg.has("text")){
+            String text=msg.get("text").getAsString();
+            String hash=hex(digest().digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            if(hash.equals(lastClipboardHash))return;
+            lastClipboardHash=hash;
+        }
+        try{live.send(msg);}catch(IOException e){event("notice","text","实时协同发送失败");}
+    }
+
+    public void enableAutoSync(Path directory,String pin) throws IOException {
+        stopAutoSync();
+        if(directory==null)return;
+        pairs.name(pin);
+        folderSync=new FolderSync(directory,(file,hash)->{
+            JsonObject sig=new JsonObject();
+            sig.addProperty("type","syncSignal");
+            sig.addProperty("file",file.getFileName().toString());
+            sig.addProperty("sha256",hash);
+            sendLive(sig);
+            event("autoSyncChanged","file",file.getFileName().toString(),"sha256",hash,"pin",pin);
+        });
+        event("autoSyncState","enabled",true,"path",directory.toString(),"pin",pin);
+    }
+
+    public void stopAutoSync(){
+        FolderSync s=folderSync;
+        folderSync=null;
+        if(s!=null){
+            s.close();
+            event("autoSyncState","enabled",false);
+        }
+    }
+
+    private Lan.Exchange shareServer(){
+        return (in,out,pin)->{
+            String peer=pairs.name(pin);
+            FolderArchive.Directory root=shared;
+            Path writable=pairs.allowed(pin,"remoteFiles")?sharedWritable:null;
+            textOnly=true;
+            try{
+                SharedFiles.serve(in,out,root,writable,(action,entry)->{
+                    if(pairs.allowed(pin,"remoteFiles")&&("browse".equals(action)||"list".equals(action)||"get".equals(action)||"sync".equals(action)))
+                        return root==shared&&!cancelled;
+                    String id=UUID.randomUUID().toString();
+                    return prompt(id,()->event("collabOffer","id",id,"action",action,"entry",entry,"peer",peer,"fingerprint",pin))
+                            &&root==shared&&!cancelled;
+                },observer);
+            }finally{textOnly=false;}
+        };
+    }
+
     public void receive(String host, boolean advertise) {
         receive(host,advertise,false);
     }
@@ -256,17 +373,9 @@ public final class Client implements Closeable {
             sender=null;
             int wait=(int)Math.max(1,TimeUnit.NANOSECONDS.toMillis(deadline-System.nanoTime()));
             try(Lan active=next){
-            active.exchange((in,out,pin)->{
+            active.exchange(shareServer()).live((in,out,pin)->{
                 String peer=pairs.name(pin);
-                FolderArchive.Directory root=shared;
-                textOnly=true;
-                try{
-                    SharedFiles.serve(in,out,root,(action,entry)->{
-                        String id=UUID.randomUUID().toString();
-                        return prompt(id,()->event("collabOffer","id",id,"action",action,"entry",entry,"peer",peer,"fingerprint",pin))
-                                &&root==shared&&!cancelled;
-                    },observer);
-                }finally{textOnly=false;}
+                runLive(in,out,pin,peer,true);
             }).listen(host,Lan.PORT,identity,inbox,inv->{
                 String[] qr=null;
                 if(!host.equals("127.0.0.1")){
@@ -297,6 +406,8 @@ public final class Client implements Closeable {
     public synchronized void cancel() {
         stopScan();
         stopBeacon();
+        LiveSession live=activeLive;
+        if(live!=null)live.close();
         Lan session=current;
         if(session==null||cancelled)return;
         cancelled=true;
@@ -363,29 +474,42 @@ public final class Client implements Closeable {
             case "receive" -> receive(m.get("host").getAsString(),m.get("advertise").getAsBoolean(),
                     m.has("continuous")&&m.get("continuous").getAsBoolean());
             case "pair" -> pair(m.get("host").getAsString(),port(m),m.get("pin").getAsString());
-            case "pairPermission","unpair","clearParts" -> {
+            case "pairPermission","pairCapability","unpair","clearParts" -> {
                 synchronized(this){
-                    if(current!=null){event("notice","text","请先停止当前任务");return;}
+                    if(current!=null&&!m.get("cmd").getAsString().equals("pairCapability")){event("notice","text","请先停止当前任务");return;}
                     try{
-                        if(m.get("cmd").getAsString().equals("clearParts")){
+                        String cmd=m.get("cmd").getAsString();
+                        if(cmd.equals("clearParts")){
                             Partials.clear(inbox);event("notice","text","续传缓存已清空");
+                        }else if(cmd.equals("pairCapability")){
+                            String pin=m.get("pin").getAsString(),cap=m.get("capability").getAsString();
+                            boolean enabled=m.get("enabled").getAsBoolean();
+                            pairs.setPermission(pin,cap,enabled);
+                            event("pairs","list",pairs.list());
                         }else{
-                            pairs.change(m.get("pin").getAsString(),m.get("cmd").getAsString().equals("unpair")
+                            pairs.change(m.get("pin").getAsString(),cmd.equals("unpair")
                                     ?null:m.get("enabled").getAsBoolean());
                             event("pairs","list",pairs.list());
                         }
                     }catch(IOException e){event("notice","text","操作失败 · "+e.getMessage());}
                 }
             }
+            case "liveConnect" -> start(session->{
+                String host=m.get("host").getAsString(),pin=m.get("pin").getAsString();
+                String peer=pairs.name(pin);
+                session.connectLive(host,port(m),pin,keys.load(),label,observer,(in,out,remote)->runLive(in,out,remote,peer,false));
+            });
+            case "liveSend" -> {
+                if(m.has("data")&&m.get("data").isJsonObject())sendLive(m.getAsJsonObject("data"));
+            }
             case "collab" -> start(session->{
                 String host=m.get("host").getAsString(),pin=m.get("pin").getAsString();
-                String action=m.get("action").getAsString(),entry=m.get("entry").getAsString();
+                String action=m.get("action").getAsString(),entry=m.has("entry")&&!m.get("entry").isJsonNull()?m.get("entry").getAsString():"";
                 pairs.name(pin);
                 session.exchange((in,out,peer)->{
                     if(!pin.equals(peer))throw new IOException("对方身份不符");
-                    List<String> names=SharedFiles.fetch(in,out,peer,inbox,action,entry,observer);
-                    if(action.equals("list"))event("sharedFiles","names",names,"pin",pin);
-                }).connect(host,Lan.PORT,pin,Collections.emptyList(),observer,keys.load(),label,false);
+                    runCollabClient(in,out,peer,action,entry,selection);
+                }).connect(host,port(m),pin,Collections.emptyList(),observer,keys.load(),label,false);
             });
             case "sendMany" -> sendMany(m.getAsJsonArray("targets"),selection);
             case "relaySend" -> {
@@ -393,15 +517,35 @@ public final class Client implements Closeable {
                 start(session->{
                     String endpoint=m.get("host").getAsString(),pin=m.get("pin").getAsString(),room=m.get("entry").getAsString();
                     pairs.name(pin);
-                    session.tunnel(relayTunnel).relaySend(endpoint,room,pin,snapshot,observer,keys.load(),label);
+                    Lan.Tunnel t=resolveTunnel(m);
+                    session.tunnel(t).relaySend(endpoint,room,pin,snapshot,observer,keys.load(),label);
                 });
             }
+            case "relaySendText" -> start(session->{
+                String endpoint=m.get("host").getAsString(),pin=m.get("pin").getAsString(),room=m.get("entry").getAsString();
+                String text=m.get("text").getAsString();
+                if(text==null||text.trim().isEmpty()||text.length()>16384)throw new IOException("文字需为 1 至 16384 个字符");
+                pairs.name(pin);
+                textOnly=true;
+                byte[] bytes=text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                Item item=new Item("AnyToss-文字.txt",()->new ByteArrayInputStream(bytes));
+                session.tunnel(resolveTunnel(m)).relaySend(endpoint,room,pin,Collections.singletonList(item),observer,keys.load(),label);
+            });
+            case "relayCollab" -> start(session->{
+                String endpoint=m.get("host").getAsString(),pin=m.get("pin").getAsString(),room=m.get("entry").getAsString();
+                String action=m.get("action").getAsString(),path=m.has("path")&&!m.get("path").isJsonNull()?m.get("path").getAsString():"";
+                pairs.name(pin);
+                session.tunnel(resolveTunnel(m)).exchange((in,out,peer)->{
+                    if(!pin.equals(peer))throw new IOException("对方身份不符");
+                    runCollabClient(in,out,peer,action,path,selection);
+                }).relaySend(endpoint,room,pin,Collections.emptyList(),observer,keys.load(),label);
+            });
             case "relayReceive" -> start(session->{
                 String endpoint=m.get("host").getAsString(),pin=m.get("pin").getAsString(),room=m.get("entry").getAsString();
                 pairs.name(pin);
                 remaining=0;
                 sender=null;
-                session.tunnel(relayTunnel).relayReceive(endpoint,room,pin,keys.load(),inbox,this::approve,observer,label);
+                session.tunnel(resolveTunnel(m)).exchange(shareServer()).relayReceive(endpoint,room,pin,keys.load(),inbox,this::approve,observer,label);
             });
             case "send" -> send(m.get("host").getAsString(),port(m),m.get("pin").getAsString(),selection);
             case "sendText" -> sendText(m.get("host").getAsString(),port(m),m.get("pin").getAsString(),m.get("text").getAsString());
@@ -411,7 +555,44 @@ public final class Client implements Closeable {
         }
     }
 
+    private Lan.Tunnel resolveTunnel(JsonObject m){
+        if(relayTunnel!=null)return relayTunnel;
+        if(m.has("p2p")&&m.get("p2p").getAsBoolean()){
+            String stun=m.has("stun")&&!m.get("stun").isJsonNull()?m.get("stun").getAsString():"";
+            int stunPort=m.has("stunPort")&&!m.get("stunPort").isJsonNull()?m.get("stunPort").getAsInt():3478;
+            return (ep,room,rx,reg)->Relay.joinWithP2P(ep,room,rx,stun,stunPort,reg);
+        }
+        return Relay::join;
+    }
+
+    private void runCollabClient(DataInputStream in,DataOutputStream out,String peer,String action,String entry,List<Item> selection) throws IOException {
+        if("browse".equals(action)){
+            List<SharedFiles.Entry> entries=SharedFiles.browse(in,out,entry,observer);
+            JsonArray arr=new JsonArray();
+            for(SharedFiles.Entry e:entries){
+                JsonObject o=new JsonObject();
+                o.addProperty("name",e.name());o.addProperty("dir",e.dir());o.addProperty("size",e.size());
+                arr.add(o);
+            }
+            event("sharedBrowse","path",entry,"entries",arr,"pin",peer);
+        }else if("mkdir".equals(action)){
+            SharedFiles.mkdir(in,out,entry,observer);
+            event("notice","text","已在对方共享目录创建 "+entry);
+        }else if("put".equals(action)){
+            if(selection.isEmpty())throw new IOException("请先选择要上传的文件");
+            Item item=selection.get(0);
+            String remotePath=entry.isEmpty()?item.name():entry+"/"+item.name();
+            SharedFiles.upload(in,out,remotePath,item.source(),observer);
+        }else{
+            List<String> names=SharedFiles.fetch(in,out,peer,inbox,action,entry,observer);
+            if("list".equals(action))event("sharedFiles","names",names,"pin",peer);
+        }
+    }
+
     @Override public void close(){
+        stopAutoSync();
+        LiveSession live=activeLive;
+        if(live!=null)live.close();
         cancel();
         transfers.shutdownNow();
         discovery.shutdownNow();

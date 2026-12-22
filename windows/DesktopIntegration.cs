@@ -129,14 +129,23 @@ sealed partial class TossWindow {
             return new{cmd,targets,files=selected};
         }
         string? host=m.GetProperty("host").GetString(),pin=m.GetProperty("pin").GetString();
-        if(cmd is "relaySend" or "relayReceive"){
+        bool p2p=m.TryGetProperty("p2p",out var p2pEl)&&p2pEl.ValueKind==JsonValueKind.True;
+        string? stun=m.TryGetProperty("stun",out var stunEl)&&stunEl.ValueKind==JsonValueKind.String?stunEl.GetString():null;
+        if(cmd is "relaySend" or "relayReceive" or "relaySendText" or "relayCollab"){
             string? room=m.GetProperty("entry").GetString();
-            if(cmd=="relayReceive")return new{cmd,host,pin,entry=room};
+            if(cmd=="relayReceive")return new{cmd,host,pin,entry=room,p2p,stun};
+            if(cmd=="relaySendText")return new{cmd,host,pin,entry=room,text=m.GetProperty("text").GetString(),p2p,stun};
+            if(cmd=="relayCollab")return new{cmd,host,pin,entry=room,action=m.GetProperty("action").GetString(),
+                path=m.TryGetProperty("path",out var pEl)?pEl.GetString():"",files=selected,p2p,stun};
             if(selectedFolder!=null||selected.Length==0)throw new IOException("跨网发送请先选择普通文件");
-            return new{cmd,host,pin,entry=room,files=selected};
+            return new{cmd,host,pin,entry=room,files=selected,p2p,stun};
         }
-        if(cmd=="collab")return new{cmd,host,pin,action=m.GetProperty("action").GetString(),
-            entry=m.TryGetProperty("entry",out var entry)?entry.GetString():""};
+        if(cmd=="collab"){
+            string? action=m.GetProperty("action").GetString();
+            return new{cmd,host,pin,action,
+                entry=m.TryGetProperty("entry",out var entry)?entry.GetString():"",
+                files=action=="put"?selected:Array.Empty<string>()};
+        }
         int port=m.TryGetProperty("port",out var value)&&value.ValueKind!=JsonValueKind.Null?value.GetInt32():AndroidTools.Port;
         if(port!=AndroidTools.Port&&(host!="127.0.0.1"||port!=android.ForwardedPort))
             throw new IOException("请重新连接 USB 设备");
@@ -144,6 +153,7 @@ sealed partial class TossWindow {
             "send"=>new{cmd,host,pin,port,files=selected,folder=selectedFolder},
             "sendText"=>new{cmd,host,pin,port,text=m.GetProperty("text").GetString()},
             "pair"=>new{cmd,host,pin,port},
+            "liveConnect"=>new{cmd,host,pin,port},
             _=>throw new ArgumentException("操作无效")
         };
     }
