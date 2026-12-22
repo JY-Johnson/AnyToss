@@ -9,7 +9,7 @@ import java.util.function.Consumer;
 
 /** Framed JSON message channel over an already-authenticated mTLS connection between paired peers. */
 final class LiveSession implements Closeable {
-    private static final int MAX_FRAME = 256 * 1024;
+    private static final int MAX_FRAME = 2 * 1024 * 1024;
     private final DataInputStream in;
     private final DataOutputStream out;
     private final Object writeLock = new Object();

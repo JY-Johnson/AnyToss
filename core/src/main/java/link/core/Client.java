@@ -494,6 +494,27 @@ public final class Client implements Closeable {
                 }
                 event("liveControl","pin",pin,"peer",peerName,"data",msg);
             }
+            case "phoneCmd" -> {
+                String reqId=msg.has("id")?msg.get("id").getAsString():"";
+                String act=msg.has("action")?msg.get("action").getAsString():"";
+                if(!pairs.allowed(pin,"phoneControl")){
+                    JsonObject res=new JsonObject();
+                    res.addProperty("type","phoneResult");
+                    res.addProperty("id",reqId);
+                    res.addProperty("action",act);
+                    res.addProperty("ok",false);
+                    res.addProperty("error","对方尚未允许控机与自动化，请在对方「授权 → "+label+"」打开控机开关");
+                    sendLive(res);
+                    long now=System.currentTimeMillis();
+                    if(now-lastDeniedAt>3000){
+                        lastDeniedAt=now;
+                        event("notice","text",peerName+" 正在请求远程控机/自动化，请前往「授权 → "+peerName+"」开启控机权限");
+                    }
+                    return;
+                }
+                event("livePhoneCmd","pin",pin,"peer",peerName,"data",msg);
+            }
+            case "phoneResult" -> event("livePhoneResult","pin",pin,"peer",peerName,"data",msg);
             case "syncSignal" -> {
                 if(!pairs.allowed(pin,"remoteFiles"))return;
                 event("liveSyncSignal","pin",pin,"peer",peerName,"data",msg);

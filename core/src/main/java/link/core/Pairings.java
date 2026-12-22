@@ -8,7 +8,7 @@ import java.util.*;
 
 /** Only the authenticated pairing exchange can add an identity. Permissions are separate local choices. */
 final class Pairings {
-    static final Set<String> CAPABILITIES = Set.of("automatic","clipboard","notifications","remoteControl","remoteFiles");
+    static final Set<String> CAPABILITIES = Set.of("automatic","clipboard","notifications","remoteControl","remoteFiles","phoneControl");
     private final Path file;
     private JsonObject saved=new JsonObject();
     private boolean unreadable;

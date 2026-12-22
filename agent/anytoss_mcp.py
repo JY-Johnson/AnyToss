@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -423,8 +424,78 @@ class Service:
         self.record("test_plan", plan=key, targets=targets, actions=actions, **info)
         return dict(plan=key, targets=targets, actions=actions, expiresIn=300, **info)
 
+    def bridge_rpc(self, payload, timeout=14.0):
+        bridge_file = self.directory.parent / "live-bridge.json"
+        try:
+            meta = json.loads(bridge_file.read_bytes())
+            port = int(meta["port"])
+            tok = str(meta["token"])
+            require(1 <= port <= 65535 and len(tok) >= 32, "bridge_unavailable")
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Denied("live_bridge_not_running") from None
+        req = dict(payload, token=tok)
+        raw = (json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+                sock.settimeout(timeout)
+                sock.sendall(raw)
+                buf = bytearray()
+                while len(buf) < 4 * 1024 * 1024:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    nl = chunk.find(b"\n")
+                    if nl >= 0:
+                        buf.extend(chunk[:nl])
+                        break
+                    buf.extend(chunk)
+        except OSError:
+            raise Denied("live_bridge_unreachable") from None
+        try:
+            return json.loads(buf.decode("utf-8"))
+        except ValueError:
+            raise Denied("bridge_bad_response") from None
+
     def call(self, name, args):
         validate(name, args)
+        if name == "phone_status":
+            res = self.bridge_rpc(dict(action="bridgeStatus"))
+            self.record("phone_status", connected=bool(res.get("connected")))
+            return res
+        if name == "phone_ui_tree":
+            res = self.bridge_rpc(dict(action="uiTree"))
+            self.record("phone_ui_tree", ok=bool(res.get("ok")))
+            return res
+        if name == "phone_screenshot":
+            res = self.bridge_rpc(dict(action="screenshot", maxWidth=640, quality=72))
+            if res.get("ok") and isinstance(res.get("data"), dict) and res["data"].get("base64"):
+                raw_img = base64.b64decode(res["data"]["base64"])
+                cap_dir = self.directory / "captures"
+                cap_dir.mkdir(parents=True, exist_ok=True)
+                out_file = cap_dir / (token() + ".jpg")
+                out_file.write_bytes(raw_img)
+                out = dict(ok=True, path=str(out_file), width=res["data"].get("width"),
+                           height=res["data"].get("height"), screenW=res["data"].get("screenW"),
+                           screenH=res["data"].get("screenH"), bytes=len(raw_img))
+                self.record("phone_screenshot", ok=True, file=out_file.name)
+                return out
+            self.record("phone_screenshot", ok=False, error=res.get("error"))
+            return res
+        if name == "phone_act":
+            act = args["action"]
+            extra_raw = args.get("params", "")
+            extra = {}
+            if extra_raw:
+                try:
+                    parsed = json.loads(extra_raw)
+                    require(isinstance(parsed, dict), "invalid_params")
+                    extra = parsed
+                except ValueError:
+                    raise Denied("invalid_params_json") from None
+            payload = dict(extra, action=act)
+            res = self.bridge_rpc(payload)
+            self.record("phone_act", action=act, ok=bool(res.get("ok")))
+            return res
         if name in ("task_status", "task_cancel"):
             with self.lock:
                 job = self.jobs.get(args["task"])
@@ -636,6 +707,7 @@ STRING = dict(type="string", minLength=1, maxLength=48)
 OPT_PATH = dict(type="string", minLength=0, maxLength=256)
 ARRAY = dict(type="array", items=STRING, minItems=1, maxItems=LIMIT, uniqueItems=True)
 ACTIONS = ("install", "launch", "home", "screenshot", "logs", "ui_act")
+PHONE_ACTIONS = ("tap", "longPress", "swipe", "tapNode", "setText", "global", "launchApp", "listApps")
 TOOLS = {
     "devices_list": ("列出已授权的目录、收件人、可拉取设备与测试机。", {}),
     "devices_ping": ("按需探测已授权局域网配对设备当前是否开启接收监听。", {}),
@@ -648,6 +720,11 @@ TOOLS = {
     "test_run": ("执行已核对的计划，自动生成 HTML/Markdown 测试报告与证据。", dict(plan=STRING)),
     "ui_act": ("在已授权测试机前台目标应用上执行受控交互（tap/swipe/key/text）。", dict(
         device=STRING, action=dict(type="string", enum=["tap", "swipe", "key", "text"]), value=dict(type="string", minLength=1, maxLength=128))),
+    "phone_status": ("查询当前通过免调试加密互联连接的手机状态（电量、无障碍服务与控机授权）。", {}),
+    "phone_ui_tree": ("免 ADB 毫秒级获取当前互联手机的界面控件树（JSON 节点含索引、文字、描述与坐标）。", {}),
+    "phone_screenshot": ("免 ADB 截取当前互联手机画面（Android 11+ 无障碍截屏）并保存到本地返回路径。", {}),
+    "phone_act": ("免 ADB 在已授权互联手机上执行自动化操作（tap/longPress/swipe/tapNode/setText 中文直写/global/launchApp/listApps），params 为 JSON 字符串。", dict(
+        action=dict(type="string", enum=list(PHONE_ACTIONS)), params=dict(type="string", minLength=0, maxLength=8192))),
     "task_status": ("查询本会话任务、逐项结果及测试报告文件。", dict(task=STRING)),
     "task_cancel": ("停止后续操作，已发送文件和已完成安装无法撤销。", dict(task=STRING)),
 }
@@ -666,7 +743,7 @@ def validate(name, args):
                 require(set(v) <= set(ACTIONS), "invalid_actions")
         elif "enum" in spec:
             require(isinstance(v, str) and v in spec["enum"], "invalid_value")
-        elif k in ("remote_file", "value"):
+        elif k in ("remote_file", "value", "params"):
             require(isinstance(v, str) and spec["minLength"] <= len(v) <= spec["maxLength"], "invalid_value")
         else:
             require(match(ALIAS, v), "invalid_value")
