@@ -19,6 +19,11 @@ public final class Client implements Closeable {
         t.setDaemon(true);
         return t;
     });
+    private final ExecutorService liveWriter = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "AnyToss-LiveOut");
+        t.setDaemon(true);
+        return t;
+    });
     private final ScheduledExecutorService presenceTimer = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "AnyToss-Probe");
         t.setDaemon(true);
@@ -467,16 +472,20 @@ public final class Client implements Closeable {
     }
 
     public void sendLive(JsonObject msg){
-        LiveSession live=activeLive;
-        if(live==null)return;
-        String type=msg.has("type")?msg.get("type").getAsString():"";
-        if("clipboard".equals(type)&&msg.has("text")){
-            String text=msg.get("text").getAsString();
+        if(activeLive==null||msg==null)return;
+        JsonObject copy=msg.deepCopy();
+        String type=copy.has("type")?copy.get("type").getAsString():"";
+        if("clipboard".equals(type)&&copy.has("text")){
+            String text=copy.get("text").getAsString();
             String hash=hex(digest().digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
             if(hash.equals(lastClipboardHash))return;
             lastClipboardHash=hash;
         }
-        try{live.send(msg);}catch(IOException e){event("notice","text","实时协同发送失败");}
+        liveWriter.execute(()->{
+            LiveSession live=activeLive;
+            if(live==null)return;
+            try{live.send(copy);}catch(IOException e){event("notice","text","实时协同发送失败");}
+        });
     }
 
     public void enableAutoSync(Path directory,String pin) throws IOException {
@@ -785,6 +794,7 @@ public final class Client implements Closeable {
         transfers.shutdownNow();
         discovery.shutdownNow();
         liveExecutor.shutdownNow();
+        liveWriter.shutdownNow();
         presenceTimer.shutdownNow();
     }
 }

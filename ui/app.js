@@ -15,7 +15,7 @@ function save(key,value){
  catch{notify('此设备无法保存本地偏好')}
 }
 let skin=load('skin',0),scheme=load('scheme',0),peers=load('peers',[]),historyItems=load('tasks',[])
-let advertise=load('advertise',true),localIP=load('localIP',''),localName='',localPin='',addresses=[]
+let advertise=load('advertise',true),localIP=load('localIP',''),localName='',localPin='',addresses=[],winMaximized=false
 let page=0,modal='',selected=null,files=[],incoming=null,working=false,scanning=false,picking=false
 let discovered=[],task=null,invite=null,entry=null,notice='',noticeTimer,lastTheme=null,remember=false
 let manualHost='',manualPin='',lastSource='',receiveUntil=0,folderChosen=false,systemDark=null
@@ -301,9 +301,15 @@ function draw(reset=false){
  if(dark!==lastTheme){lastTheme=dark;send('appearance',{dark})}
  serial=0
  $('#stage').innerHTML='<div class="app '+skins[skin]+(dark?' night':'')+(mobile?' android':'')+'">'+
- '<header class="topbar" '+(modal?'inert':'')+'><div class="brand">'+bird(31)+'AnyToss <span>随传</span></div><div class="actions">'+
+ '<header class="topbar'+(host&&!mobile?' desktop-chrome':'')+'" '+(modal?'inert':'')+'><div class="brand">'+bird(31)+'AnyToss <span>随传</span></div><div class="actions">'+
  (working?btn('home','进行中','text'):btn('near',ico('wifi',17)+'附近','text'))+
- iconBtn('appearance','palette','切换设计风格')+'</div></header>'+
+ iconBtn('appearance','palette','切换设计风格')+
+ (host&&!mobile?'<span class="win-sep" aria-hidden="true"></span><div class="win-controls">'+
+  '<button type="button" class="win-btn" data-go="winMin" title="最小化到托盘" aria-label="最小化"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>'+
+  '<button type="button" class="win-btn" data-go="winMax" title="'+(winMaximized?'还原':'最大化')+'" aria-label="'+(winMaximized?'还原':'最大化')+'"><svg width="12" height="12" viewBox="0 0 12 12">'+(winMaximized?'<path d="M3.5 4.5h5v5h-5zM4.8 4.5V2.8h4.4v4.4H8.5" fill="none" stroke="currentColor" stroke-width="1.2"/>':'<rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.25"/>')+'</svg></button>'+
+  '<button type="button" class="win-btn win-close" data-go="winClose" title="关闭" aria-label="关闭"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.6 2.6l6.8 6.8M9.4 2.6l-6.8 6.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg></button>'+
+  '</div>':'')+
+ '</div></header>'+
  '<div class="frame" '+(modal?'inert':'')+'><nav aria-label="应用导航">'+names.map((name,i)=>(i===4?'<div class="spacer"></div>':'')+btn('page:'+i,ico(symbols[i],20)+name,'nav',{pressed:page===i||(i===1&&page===5)})).join('')+
  '<div class="local"><strong>'+esc(localName||'本机')+'</strong><span class="small">'+ico('shield',14)+'端到端加密</span></div></nav>'+
  '<div class="main"><div class="content">'+content()+'</div></div></div>'+dialog()+'<div role="status" class="msg">'+esc(notice)+'</div></div>'
@@ -348,6 +354,7 @@ function activate(cmd){
  }
  let reset=false
  switch(id){
+  case 'winMin':case 'winMax':case 'winClose':send(id);return
   case 'updates':page=4;draw(true);$('#updates').scrollIntoView();return
   case 'checkUpdate':
    if(!working&&!updateBusy()){lastCheck=Date.now();save('lastCheck',lastCheck);send('updateCheck')}
@@ -438,6 +445,7 @@ window.onHost=m=>{
    if(m.phase==='idle')checkDue()
    if(page!==4&&page!==0||modal||working)return
    break
+  case 'winState':winMaximized=!!m.maximized;break
   case 'systemTheme':systemDark=m.dark;break
   case 'adapters':adapters=m.hints;return
   case 'init':
@@ -507,6 +515,16 @@ window.appBack=()=>{
  if(working){notify('请先停止或完成当前任务');return true}
  return false
 }
+document.addEventListener('mousedown',e=>{
+ if(!host||mobile||e.button!==0)return
+ const bar=e.target.closest('.topbar.desktop-chrome')
+ if(bar&&!e.target.closest('button,input,select,a'))send('winDrag')
+})
+document.addEventListener('dblclick',e=>{
+ if(!host||mobile)return
+ const bar=e.target.closest('.topbar.desktop-chrome')
+ if(bar&&!e.target.closest('button,input,select,a'))send('winMax')
+})
 document.addEventListener('click',e=>{
  const button=e.target.closest('[data-go]')
  if(button)activate(button.dataset.go)

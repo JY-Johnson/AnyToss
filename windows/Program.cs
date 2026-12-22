@@ -82,7 +82,18 @@ sealed partial class TossWindow : Form {
         tray.DoubleClick += (_,_)=>Restore();
         tray.BalloonTipClicked += (_,_)=>Restore();
         tray.Visible = !Checking;
-        Resize += (_,_)=> { if(WindowState==FormWindowState.Minimized) Hide(); };
+        if (!Checking) {
+            Padding = new Padding(2);
+            BackColor = Color.FromArgb(255, 255, 255);
+            HandleCreated += (_, _) => WindowChrome.ApplyRoundedShadow(Handle);
+        }
+        Resize += (_,_)=> {
+            if(WindowState==FormWindowState.Minimized) Hide();
+            else if(!Checking){
+                Padding = WindowState == FormWindowState.Maximized ? Padding.Empty : new Padding(2);
+                if(ready) Emit(new{kind="winState",maximized=WindowState==FormWindowState.Maximized});
+            }
+        };
         Shown += async (_,_)=>{
             try {
                 if(args is ["--tray"])Hide();
@@ -110,6 +121,8 @@ sealed partial class TossWindow : Form {
     }
 
     protected override void WndProc(ref Message m){
+        if(!Checking&&m.Msg==WindowChrome.WM_NCCALCSIZE&&WindowChrome.HandleNcCalcSize(this,ref m))return;
+        if(!Checking&&m.Msg==WindowChrome.WM_NCHITTEST&&WindowChrome.HandleNcHitTest(this,ref m))return;
         if(m.Msg==WM_CLIPBOARDUPDATE&&liveActive&&!suppressClipboard&&!Checking){
             try{
                 if(Clipboard.ContainsText()){
@@ -281,6 +294,15 @@ sealed partial class TossWindow : Form {
 #endif
             switch(cmd){
                 case "windowsSettings":Post(Settings);break;
+                case "winDrag":if(!Checking)WindowChrome.BeginDrag(Handle);break;
+                case "winMin":if(!Checking)WindowState=FormWindowState.Minimized;break;
+                case "winMax":
+                    if(!Checking){
+                        WindowState=WindowState==FormWindowState.Maximized?FormWindowState.Normal:FormWindowState.Maximized;
+                        Emit(new{kind="winState",maximized=WindowState==FormWindowState.Maximized});
+                    }
+                    break;
+                case "winClose":if(!Checking)Close();break;
                 case "fixFirewall":if(!Checking)Post(FixFirewall);break;
                 case "androidDevices":Post(Devices);break;
                 case "presence":
@@ -333,7 +355,10 @@ sealed partial class TossWindow : Form {
                     Choose(e.AdditionalObjects.OfType<CoreWebView2File>().Select(f=>f.Path).ToArray());break;
                 case "clear":Choose([]);break;
                 case "inbox":Inbox();break;
-                case "appearance":break;
+                case "appearance":
+                    if(!Checking&&m.TryGetProperty("dark",out var dk))
+                        BackColor=dk.GetBoolean()?Color.FromArgb(24,25,30):Color.FromArgb(255,255,255);
+                    break;
                 case "openUrl":
                     string url=m.GetProperty("url").GetString()??"";
                     if(Uri.TryCreate(url,UriKind.Absolute,out var parsedUri)&&(parsedUri.Scheme=="https"||parsedUri.Scheme=="http"))

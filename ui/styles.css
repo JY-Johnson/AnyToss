@@ -112,7 +112,14 @@ button:active{transform:scale(.98)}
 button[disabled]{pointer-events:none}
 .app .primary,.app .outline{min-height:var(--hit)}
 .app .primary:hover{filter:brightness(.94)}
-.app .topbar{height:calc(62px + var(--safe-top));background:none;border-bottom:1px solid var(--stroke);padding:var(--safe-top) 22px 0}
+.app .topbar{height:calc(62px + var(--safe-top));background:none;border-bottom:1px solid var(--stroke);padding:var(--safe-top) 22px 0;user-select:none}
+.app .topbar.desktop-chrome{height:52px;padding:0 8px 0 18px;cursor:default}
+.win-sep{width:1px;height:18px;background:var(--rule);margin:0 4px}
+.win-controls{display:inline-flex;align-items:center;gap:2px}
+.app .win-btn{width:38px;min-height:34px;height:34px;border-radius:8px;color:var(--muted);transition:background .14s,color .14s}
+.app .win-btn:hover{background:var(--hover);color:var(--fg)}
+.app .win-btn.win-close:hover{background:#e81123;color:#fff}
+.app.glass .win-btn,.app.md .win-btn{border-radius:16px}
 .brand{font-size:20px;letter-spacing:-.8px}
 .brand span{font-size:14px;color:var(--fg);font-weight:550}
 .frame{min-height:0}
