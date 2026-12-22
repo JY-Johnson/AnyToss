@@ -7,6 +7,7 @@ let groupPins=[],groupStates={},sharedList=[],sharedEntries=[],sharedPath='',sha
 let relayHost=readPref('relayHost',''),relayRoom='',relayPeer='',relayP2p=readPref('relayP2p',true),relayStun=readPref('relayStun','')
 let deviceGroups=readPref('deviceGroups',{}),groupFilter=''
 let liveInfo=null,peerStatuses={},liveNotifications=[],remoteText='',newFolderName=''
+let phoneShot=null,phoneTree=null,phoneText='',phoneError='',phoneBusy=false,phoneAutoRefresh=null
 let replyDrafts={},autoSyncActive=false,firewallOk=null,presenceActive=false
 
 function destination(peer){
@@ -71,6 +72,7 @@ function collaborationBar(){
   const batt=st&&st.battery>=0?('电量 '+st.battery+'%'+(st.charging?' · 充电中':'')):'端到端加密通道'
   html+='<div class="panel live-card"><div class="spread"><div><div class="live-title"><i class="dot"></i><span>已互联 · '+esc(liveInfo.peer)+'</span>'+batteryBadge(liveInfo.pin)+'</div>'+
    meta(batt+' · 可同步剪贴板、通知、遥控与并行收发文件')+'</div><div class="actions">'+
+   (!mobile?mainBtn('phoneControl','操控手机','devices'):'')+
    secondary('remotePad','触控板/键鼠','play')+secondary('notifCenter','通知 ('+liveNotifications.length+')','doc')+
    secondary('disconnectLive','断开互联','close')+'</div></div></div>'
  }
@@ -100,6 +102,7 @@ function groupEditor(){
   ['clipboard','自动同步剪贴板（实时协同期间）'],
   ['notifications','实时同步手机通知与回复'],
   ['remoteControl','允许该设备遥控本机键鼠/媒体/锁屏'],
+  ['phoneControl','允许该设备免调试控机与 Agent 自动化'],
   ['remoteFiles','允许免确认浏览并读写已共享目录']
  ]
  return '<div class="panel" style="margin:10px 0">'+
@@ -176,6 +179,32 @@ function collaborationDialog(back){
    secondary('collabMkdir','新建文件夹','plus',working)+'</div>'+
    '<div class="panel">'+rows+'</div>',
    mainBtn('close','完成')]
+ }
+ if(modal==='phoneControl'){
+  if(!liveInfo)return ['免调试操控手机','<p>请先在首页选择已配对的手机并点击「双端实时互联」</p>',mainBtn('close','完成')]
+  const st=peerStatuses[liveInfo.pin]
+  const pcAllowed=liveInfo.remoteCapabilities?.phoneControl
+  let warn=''
+  if(pcAllowed===false)warn='<div class="panel" style="border-color:var(--pending);margin:8px 0"><p class="warn" style="margin:0">手机尚未开启控机授权 · 请在手机「授权 → 本机」打开「允许该设备免调试控机与 Agent 自动化」开关</p></div>'
+  else if(st&&st.accessibility===false)warn='<div class="panel" style="border-color:var(--pending);margin:8px 0"><p class="warn" style="margin:0">手机尚未开启无障碍服务 · 请在手机「设置 → Android 存储与通知 → 无障碍控机与自动化」开启</p></div>'
+  const errUi=phoneError?'<div class="panel" style="border-color:var(--pending);margin:8px 0"><p class="warn" style="margin:0">'+esc(phoneError)+'</p></div>':''
+  const screenUi=phoneShot
+   ?'<div id="phoneScreen" class="phone-screen" role="application" aria-label="手机画面控制区"><img src="data:'+esc(phoneShot.mime||'image/jpeg')+';base64,'+phoneShot.base64+'" draggable="false" alt="手机实时画面"></div>'
+   :'<div id="phoneScreen" class="phone-screen empty-screen">点击「刷新画面」获取手机画面 · 支持点击、滑动与输入中文（免 USB / 无线调试）</div>'
+  const treeRows=phoneTree?.nodes?.length
+   ?'<div class="tree-chips">'+phoneTree.nodes.slice(0,40).filter(n=>n.text||n.desc||n.click).map(n=>btn('phoneTapNode:'+n.i,'['+n.i+'] '+esc((n.text||n.desc||n.cls).slice(0,18)),'outline')).join('')+'</div>'
+   :''
+  return ['操控手机 · '+esc(liveInfo.peer),
+   warn+errUi+screenUi+
+   '<div class="actions tools">'+
+   mainBtn('phoneShot',phoneBusy?'获取中…':'刷新画面','scan',phoneBusy)+
+   secondary('phoneUiTree','读取 UI 树','doc',phoneBusy)+
+   secondary('phoneGlobal:back','返回')+secondary('phoneGlobal:home','主页')+
+   secondary('phoneGlobal:recents','多任务')+secondary('phoneGlobal:notifications','通知栏')+'</div>'+
+   '<div class="spread" style="gap:8px;margin:8px 0"><input id="phoneText" maxlength="2048" placeholder="直接输入中文或英文到手机输入框…" value="'+esc(phoneText)+'">'+
+   mainBtn('phoneSetText','输入到手机','send',!phoneText)+'</div>'+
+   (phoneTree?meta('前台应用：'+(phoneTree.package||'未知')+' · 共 '+phoneTree.count+' 个控件（点击下方标签直接触发）')+treeRows:''),
+   mainBtn('close','关闭')]
  }
  if(modal==='remotePad'){
   if(!liveInfo)return ['手机遥控电脑','<p>请先在首页选择已配对的电脑并点击「双端实时互联」，再使用触控板和键盘遥控</p>',mainBtn('close','完成')]
@@ -308,6 +337,37 @@ function collaborationAction(id,n,param=''){
  }
  if(id==='remotePad'){
   modal='remotePad';draw();return true
+ }
+ if(id==='phoneControl'){
+  if(!liveInfo)return notify('请先开启双端实时互联'),true
+  phoneError='';modal='phoneControl';draw()
+  if(!phoneShot)collaborationAction('phoneShot',0)
+  return true
+ }
+ if(id==='phoneShot'||id==='phoneUiTree'){
+  if(!liveInfo)return true
+  phoneBusy=true;phoneError='';draw()
+  send('liveSend',{data:{type:'phoneCmd',id:'ui-'+Date.now(),action:id==='phoneShot'?'screenshot':'uiTree',maxWidth:540,quality:68}})
+  return true
+ }
+ if(id==='phoneGlobal'){
+  if(!liveInfo||!param)return true
+  send('liveSend',{data:{type:'phoneCmd',id:'ui-'+Date.now(),action:'global',key:param}})
+  clearTimeout(phoneAutoRefresh);phoneAutoRefresh=setTimeout(()=>{if(modal==='phoneControl'&&liveInfo)collaborationAction('phoneShot',0)},750)
+  return true
+ }
+ if(id==='phoneTapNode'){
+  if(!liveInfo)return true
+  send('liveSend',{data:{type:'phoneCmd',id:'ui-'+Date.now(),action:'tapNode',index:n}})
+  clearTimeout(phoneAutoRefresh);phoneAutoRefresh=setTimeout(()=>{if(modal==='phoneControl'&&liveInfo)collaborationAction('phoneShot',0)},750)
+  return true
+ }
+ if(id==='phoneSetText'){
+  if(!liveInfo||!phoneText)return true
+  send('liveSend',{data:{type:'phoneCmd',id:'ui-'+Date.now(),action:'setText',text:phoneText}})
+  phoneText='';draw()
+  clearTimeout(phoneAutoRefresh);phoneAutoRefresh=setTimeout(()=>{if(modal==='phoneControl'&&liveInfo)collaborationAction('phoneShot',0)},750)
+  return true
  }
  if(id==='notifCenter'){
   modal='notifCenter';draw();return true
@@ -481,10 +541,25 @@ function collaborationEvent(m){
    notify(m.message||'对方尚未开启该功能授权')
    return true
   case 'liveDisconnected':
-   liveInfo=null
+   liveInfo=null;phoneShot=null;phoneTree=null;phoneBusy=false;phoneError=''
+   clearTimeout(phoneAutoRefresh)
    if(!working&&task&&String(task.text||'').includes('实时协同'))task=null
    notify('实时协同已断开')
    return true
+  case 'livePhoneResult':{
+   const res=m.data||{}
+   phoneBusy=false
+   if(!res.ok){
+    phoneError=res.error||'控机操作失败'
+    if(modal!=='phoneControl')notify(phoneError)
+   }else{
+    phoneError=''
+    if(res.action==='screenshot'&&res.data?.base64)phoneShot=res.data
+    else if(res.action==='uiTree'&&res.data)phoneTree=res.data
+    else if(res.action==='setText')notify('已输入文字到手机')
+   }
+   return modal==='phoneControl'
+  }
   case 'liveStatus':
    if(m.pin&&m.data)peerStatuses[m.pin]=m.data
    return true
@@ -528,6 +603,10 @@ document.addEventListener('input',e=>{
  if(e.target.id==='relayRoom')relayRoom=e.target.value
  if(e.target.id==='relayStun')relayStun=e.target.value
  if(e.target.id==='remoteText')remoteText=e.target.value
+ if(e.target.id==='phoneText'){
+  phoneText=e.target.value
+  const b=document.querySelector('[data-go="phoneSetText"]');if(b)b.disabled=!phoneText
+ }
  if(e.target.id==='newFolderName')newFolderName=e.target.value
  if(e.target.classList?.contains('replyInput'))replyDrafts[e.target.dataset.key]=e.target.value
  if(e.target.id==='devGroup'&&entry)setGroupTag(entry.fingerprint,e.target.value)
@@ -571,4 +650,31 @@ document.addEventListener('pointerup',e=>{
  if(!padLast||e.target.id!=='touchpad')return
  if(!padMoved&&liveInfo)send('liveSend',{data:{type:'control',action:'click'}})
  padLast=null
+})
+
+// Direct click-to-tap and drag-to-swipe on the phone screenshot preview inside phoneControl modal.
+let phoneDown=null
+document.addEventListener('pointerdown',e=>{
+ const box=e.target.closest?.('#phoneScreen')
+ if(!box||!liveInfo||!phoneShot)return
+ const img=box.querySelector('img')||box
+ const r=img.getBoundingClientRect()
+ if(!r.width||!r.height)return
+ phoneDown={x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height)),t:Date.now(),r}
+})
+document.addEventListener('pointerup',e=>{
+ if(!phoneDown||!liveInfo)return
+ const start=phoneDown;phoneDown=null
+ const r=start.r
+ const x2=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y2=Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))
+ const dist=Math.hypot((x2-start.x)*r.width,(y2-start.y)*r.height)
+ if(dist>14){
+  send('liveSend',{data:{type:'phoneCmd',id:'ui-'+Date.now(),action:'swipe',x1:start.x,y1:start.y,x2,y2,ms:260}})
+ }else if(Date.now()-start.t>480){
+  send('liveSend',{data:{type:'phoneCmd',id:'ui-'+Date.now(),action:'longPress',x:start.x,y:start.y,ms:650}})
+ }else{
+  send('liveSend',{data:{type:'phoneCmd',id:'ui-'+Date.now(),action:'tap',x:start.x,y:start.y}})
+ }
+ clearTimeout(phoneAutoRefresh)
+ phoneAutoRefresh=setTimeout(()=>{if(modal==='phoneControl'&&liveInfo)collaborationAction('phoneShot',0)},750)
 })

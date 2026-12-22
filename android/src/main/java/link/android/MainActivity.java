@@ -131,6 +131,7 @@ public final class MainActivity extends Activity {
         }
         if(kind.equals("liveConnected")){
             liveActive=true;
+            if(!ongoing)ongoing=TransferService.begin(this,client);
             sendBatteryStatus();
             NotificationShare.setLiveForwarder(msg->client.sendLive(msg),getSharedPreferences("android-options",Context.MODE_PRIVATE));
             attachClipboardWatcher();
@@ -139,6 +140,10 @@ public final class MainActivity extends Activity {
             liveActive=false;
             NotificationShare.setLiveForwarder(null,null);
             detachClipboardWatcher();
+            if(ongoing&&!busy){TransferService.end(this,client);ongoing=false;}
+        }
+        if(kind.equals("livePhoneCmd")&&event.has("data")){
+            RemoteAccessService.execute(this,event.getAsJsonObject("data"),res->client.sendLive(res));
         }
         if(kind.equals("liveClipboard")&&event.has("text")){
             String text=event.get("text").getAsString();
@@ -575,6 +580,7 @@ public final class MainActivity extends Activity {
             acquireMulticast();
             client.enablePresence(true,presenceAdvertise);
         }
+        if(ready&&liveActive)sendBatteryStatus();
     }
     private void systemTheme(Configuration config){
         client.event("systemTheme","dark",(config.uiMode&Configuration.UI_MODE_NIGHT_MASK)==Configuration.UI_MODE_NIGHT_YES);
@@ -586,7 +592,7 @@ public final class MainActivity extends Activity {
     @Override protected void onStop(){
         foreground=false;
         if(ready)client.event("scanned");
-        if(!isChangingConfigurations()&&!ongoing){
+        if(!isChangingConfigurations()&&!ongoing&&!liveActive){
             client.enablePresence(false,false);
             releaseMulticast();
             client.cancel();
@@ -609,6 +615,8 @@ public final class MainActivity extends Activity {
         status.addProperty("charging",charging);
         status.addProperty("platform","android");
         status.addProperty("name",Build.MODEL);
+        status.addProperty("accessibility",RemoteAccessService.isRunning());
+        status.addProperty("sdk",Build.VERSION.SDK_INT);
         client.sendLive(status);
     }
 

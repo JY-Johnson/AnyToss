@@ -380,6 +380,35 @@ public class SessionTest {
         left.sendLive(ctrl);
         assertEquals("click",b.await("liveControl").getAsJsonObject("data").get("action").getAsString());
 
+        // Zero-ADB phone automation RPC: denied before phoneControl grant, works immediately once granted.
+        JsonObject pCmd=new JsonObject();
+        pCmd.addProperty("type","phoneCmd");pCmd.addProperty("id","r1");pCmd.addProperty("action","uiTree");
+        left.sendLive(pCmd);
+        JsonObject deniedRes=a.await("livePhoneResult").getAsJsonObject("data");
+        assertEquals("r1",deniedRes.get("id").getAsString());
+        assertFalse(deniedRes.get("ok").getAsBoolean());
+
+        JsonObject pGrant=new JsonObject();
+        pGrant.addProperty("cmd","pairCapability");pGrant.addProperty("pin",alice.fingerprint());
+        pGrant.addProperty("capability","phoneControl");pGrant.addProperty("enabled",true);
+        right.handle(pGrant,List.of());b.await("pairs");
+        assertTrue(a.await("livePeerCaps").getAsJsonObject("capabilities").get("phoneControl").getAsBoolean());
+
+        JsonObject pCmd2=new JsonObject();
+        pCmd2.addProperty("type","phoneCmd");pCmd2.addProperty("id","r2");pCmd2.addProperty("action","setText");
+        pCmd2.addProperty("text","中文自动化测试");
+        left.sendLive(pCmd2);
+        JsonObject recvCmd=b.await("livePhoneCmd").getAsJsonObject("data");
+        assertEquals("中文自动化测试",recvCmd.get("text").getAsString());
+
+        JsonObject okRes=new JsonObject();
+        okRes.addProperty("type","phoneResult");okRes.addProperty("id","r2");okRes.addProperty("action","setText");
+        okRes.addProperty("ok",true);
+        right.sendLive(okRes);
+        JsonObject gotRes=a.await("livePhoneResult").getAsJsonObject("data");
+        assertTrue(gotRes.get("ok").getAsBoolean());
+        assertEquals("r2",gotRes.get("id").getAsString());
+
         left.disconnectLive();
         a.await("liveDisconnected");b.await("liveDisconnected");
         right.enablePresence(false,false);

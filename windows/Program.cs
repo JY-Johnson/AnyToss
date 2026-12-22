@@ -51,6 +51,7 @@ sealed partial class TossWindow : Form {
     readonly WebView2 view = new() { Dock=DockStyle.Fill };
     readonly NotifyIcon tray = new();
     readonly Process engine = new();
+    LiveBridge? liveBridge;
     string[] selected = [];
     string? selectedFolder;
     bool running, closing, started, installing, liveActive, suppressClipboard;
@@ -210,6 +211,8 @@ sealed partial class TossWindow : Form {
                     if(selectedFolder!=null)selectedFolder=null;
                     else if(selected.Length>0)selected=selected[1..];
                 }
+                if(kind is "liveConnected" or "liveDisconnected" or "liveStatus" or "livePeerCaps" or "livePhoneResult")
+                    liveBridge?.OnEvent(kind,parsed.RootElement);
                 if(kind=="liveConnected"){
                     liveActive=true;
                     if(!Checking&&IsHandleCreated)RemoteInput.AddClipboardFormatListener(Handle);
@@ -263,6 +266,7 @@ sealed partial class TossWindow : Form {
         engine.BeginOutputReadLine();
         engine.BeginErrorReadLine();
         Directory.CreateDirectory(inbox);
+        if(!Checking)liveBridge=new LiveBridge(data,obj=>Write(obj));
         Write(new{data,inbox,password=Password(),name=Environment.MachineName});
         Write(new{cmd="shareDirectory",path=string.IsNullOrWhiteSpace(prefs.Shared)?inbox:prefs.Shared});
         core.Navigate(Origin+"index.html");
@@ -428,6 +432,7 @@ sealed partial class TossWindow : Form {
             e.Cancel=true;return;
         }
         closing=true;
+        liveBridge?.Dispose();
         shutdown.Cancel();
         android.Close();
         tray.Visible=false;tray.Dispose();

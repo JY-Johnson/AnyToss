@@ -251,6 +251,53 @@ class Tests(unittest.TestCase):
         self.assertTrue((ev / status["reportMd"]).is_file())
         self.assertIn("org.sample", (ev / status["reportHtml"]).read_text(encoding="utf-8"))
 
+    def test_zero_adb_phone_bridge_mcp(self):
+        import base64
+        import socket
+        # Missing live-bridge.json cleanly fails with live_bridge_not_running.
+        self.assertRaises(m.Denied, self.s.call, "phone_status", {})
+
+        tok = "c" * 64
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        self.addCleanup(srv.close)
+
+        def serve():
+            for _ in range(4):
+                conn, _ = srv.accept()
+                with conn:
+                    req = json.loads(conn.recv(65536).decode("utf-8").strip())
+                    assert req["token"] == tok
+                    act = req["action"]
+                    if act == "bridgeStatus":
+                        rep = dict(ok=True, connected=True, peer="SM-F7210", status=dict(battery=80, accessibility=True))
+                    elif act == "uiTree":
+                        rep = dict(ok=True, action="uiTree", data=dict(package="io.demo", count=1, nodes=[dict(i=0, text="发送")]))
+                    elif act == "screenshot":
+                        rep = dict(ok=True, action="screenshot", data=dict(
+                            mime="image/jpeg", width=360, height=800, screenW=1080, screenH=2400,
+                            base64=base64.b64encode(b"\xff\xd8mock-jpg").decode("ascii")))
+                    else:
+                        rep = dict(ok=True, action=act, data=dict(length=len(req.get("text", ""))))
+                    conn.sendall((json.dumps(rep, ensure_ascii=False) + "\n").encode("utf-8"))
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        (self.policy.parent.parent / "live-bridge.json").write_text(json.dumps(dict(port=port, token=tok, pid=1)))
+
+        st = self.s.call("phone_status", {})
+        self.assertTrue(st["connected"])
+        tree = self.s.call("phone_ui_tree", {})
+        self.assertEqual(tree["data"]["nodes"][0]["text"], "发送")
+        shot = self.s.call("phone_screenshot", {})
+        self.assertTrue(shot["ok"])
+        self.assertEqual(Path(shot["path"]).read_bytes(), b"\xff\xd8mock-jpg")
+        act = self.s.call("phone_act", dict(action="setText", params=json.dumps(dict(text="你好世界"), ensure_ascii=False)))
+        self.assertEqual(act["data"]["length"], 4)
+        self.assertRaises(m.Denied, self.s.call, "phone_act", dict(action="tap", params="not-json"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">AnyToss · 随传</string>
+    <string name="remote_access_desc">仅在您与电脑建立端到端加密实时互联、并在随传内明确授权该电脑后，用于免调试远程控机、获取界面树、输入文字与 Agent 自动化操作。未连接或未授权时不运行。</string>
 </resources>

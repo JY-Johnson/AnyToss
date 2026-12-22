@@ -61,16 +61,35 @@ final class AndroidOptions {
     }
 
     void show(){
-        new AlertDialog.Builder(host).setTitle("存储与通知")
+        new AlertDialog.Builder(host).setTitle("存储、通知与自动化")
                 .setItems(new String[]{"收件自动导出 · "+display(EXPORT),"只读共享目录 · "+display(SHARE),
+                        "无障碍控机与自动化 · "+(RemoteAccessService.isRunning()?"已开启":"未开启"),
                         "选择通知发送","通知应用与权限"},(d,i)->{
                     switch(i){
                         case 0 -> folderDialog(EXPORT);
                         case 1 -> folderDialog(SHARE);
-                        case 2 -> NotificationShare.choose(host,client,prefs);
-                        case 3 -> NotificationShare.settings(host,client,prefs);
+                        case 2 -> accessibilityDialog();
+                        case 3 -> NotificationShare.choose(host,client,prefs);
+                        case 4 -> NotificationShare.settings(host,client,prefs);
                     }
                 }).setNegativeButton("关闭",null).show();
+    }
+
+    private void accessibilityDialog(){
+        new AlertDialog.Builder(host).setTitle("无障碍控机与 Agent 自动化")
+                .setMessage("当前状态："+(RemoteAccessService.isRunning()?"已开启":"未开启")
+                        +"\n\n开启后，无需 USB 调试或无线调试，已授权的电脑与 Agent 即可通过加密互联通道读取界面树、截屏、点击滑动与输入中文。\n\n"
+                        +"提示：Android 13+ 首次开启侧载应用的无障碍服务，请先点「应用详情」→ 右上角菜单 →「允许受限设置」，再前往无障碍设置打开「AnyToss · 随传」。")
+                .setNegativeButton("关闭",null)
+                .setNeutralButton("应用详情",(d,i)->{
+                    try{host.startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:"+host.getPackageName())));}
+                    catch(RuntimeException e){notice("无法打开应用详情");}
+                })
+                .setPositiveButton("前往无障碍设置",(d,i)->{
+                    try{host.startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));}
+                    catch(RuntimeException e){notice("无法打开系统无障碍设置");}
+                }).show();
     }
 
     private void folderDialog(int purpose){
