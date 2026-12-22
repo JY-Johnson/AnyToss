@@ -546,7 +546,6 @@ public final class MainActivity extends Activity {
             o.addProperty("name",f.getName());
             o.addProperty("size",f.length());
             arr.add(o);
-            if(arr.size()>=200)break;
         }
         client.event("androidInbox","files",arr);
     }

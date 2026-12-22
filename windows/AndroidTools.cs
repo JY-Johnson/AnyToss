@@ -178,9 +178,11 @@ sealed partial class TossWindow {
         string Adb()=>AndroidTools.Find(prefs,"adb.exe");
         AndroidTools.Device[] ResolveDevices(System.Text.Json.JsonElement el){
             var wanted=new HashSet<string>();
-            if(el.TryGetProperty("serials",out var arr)&&arr.ValueKind==System.Text.Json.JsonValueKind.Array)
+            if(el.TryGetProperty("serials",out var arr)&&arr.ValueKind==System.Text.Json.JsonValueKind.Array){
                 foreach(var s in arr.EnumerateArray())if(s.GetString() is string str)wanted.Add(str);
-            else if(el.TryGetProperty("serial",out var single)&&single.GetString() is string s1)wanted.Add(s1);
+            }else if(el.TryGetProperty("serial",out var single)&&single.GetString() is string s1){
+                wanted.Add(s1);
+            }
             var matched=adbCache.Where(d=>d.State=="device"&&(wanted.Count==0||wanted.Contains(d.Serial))).ToArray();
             if(wanted.Count>0)return matched;
             return matched.Length>0?[matched[0]]:[];
