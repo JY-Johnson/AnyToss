@@ -27,7 +27,7 @@ public final class Nearby {
         return new Peer(host, parts[0], label(parts[1]));
     }
 
-    public static void announce(String host, String fingerprint, String name) throws IOException {
+    public static void announce(String host, String fingerprint, String name,int durationMillis) throws IOException {
         InetAddress address = Lan.address(host);
         if (address.isLoopbackAddress()) return;
         NetworkInterface network = NetworkInterface.getByInetAddress(address);
@@ -41,7 +41,7 @@ public final class Nearby {
         try (DatagramSocket socket = new DatagramSocket(0, address)) {
             socket.setBroadcast(true);
             DatagramPacket packet = new DatagramPacket(data, data.length, broadcast, PORT);
-            for (int i=0; i<60 && !Thread.currentThread().isInterrupted(); i++) {
+            for (int i=0; i*2000<durationMillis && !Thread.currentThread().isInterrupted(); i++) {
                 socket.send(packet);
                 try { Thread.sleep(2000); }
                 catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }

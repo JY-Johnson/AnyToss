@@ -1,0 +1,294 @@
+package link.core;
+
+import com.google.gson.*;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.security.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import javax.net.ssl.*;
+import link.desktop.Main;
+import org.junit.*;
+import org.junit.rules.TemporaryFolder;
+import static org.junit.Assert.*;
+import static link.core.Transfer.*;
+import link.core.ClientTest.Events;
+
+public class SessionTest {
+    @Rule public TemporaryFolder temp=new TemporaryFolder();
+    private static Lan.Identity alice,bob,other;
+    private static final String HOST="127.0.0.1";
+    private final Events a=new Events(),b=new Events();
+    private Path root,inbox;
+    private Client left,right;
+    @BeforeClass public static void certs() throws Exception {
+        alice=Main.identity();bob=Main.identity();other=Main.identity();
+    }
+    @Before public void setup(){
+        root=temp.getRoot().toPath();inbox=root.resolve("inbox");
+        left=new Client(()->alice,root.resolve("sent"),"手机",a::add,root.resolve("a"));
+        right=receiver();
+    }
+    private Client receiver(){return new Client(()->bob,inbox,"电脑",b::add,root.resolve("b"));}
+    @After public void done(){left.close();right.close();}
+    private void listen() throws Exception{
+        right.receive(HOST,false);
+        assertEquals(bob.pin(),b.await("ready").get("code").getAsString());
+    }
+    private void allow(String kind,boolean accept) throws Exception{
+        right.answer(b.await(kind).get("id").getAsString(),accept);
+    }
+    private void ended() throws Exception{a.await("idle");b.await("idle");}
+    private void pair() throws Exception{
+        listen();left.pair(HOST,bob.pin());
+        assertEquals(alice.pin(),a.await("pairCode").get("code").getAsString());
+        JsonObject offer=b.await("pairOffer");
+        assertEquals(alice.fingerprint(),offer.get("fingerprint").getAsString());
+        right.answer(offer.get("id").getAsString(),true);
+        assertEquals(bob.fingerprint(),a.await("paired").get("fingerprint").getAsString());
+        assertEquals(alice.fingerprint(),b.await("paired").get("fingerprint").getAsString());
+        ended();
+    }
+    private void permission(String cmd) throws Exception{
+        JsonObject m=new JsonObject();m.addProperty("cmd",cmd);m.addProperty("pin",alice.fingerprint());m.addProperty("enabled",true);
+        right.handle(m,List.of());b.await("pairs");
+    }
+    private void send(String name){left.send(HOST,bob.fingerprint(),List.of(new Item(name,()->new ByteArrayInputStream(new byte[]{3}))));}
+
+    @Test public void bothPinsPersistAutoIsSeparateAndRevocable() throws Exception{
+        pair();
+        listen();send("first.txt");allow("offer",false);ended();
+        assertFalse(Files.exists(inbox));
+        permission("pairPermission");
+        right.close();right=receiver();
+        listen();send("photo.jpg");b.await("result");ended();
+        assertTrue(Files.exists(inbox.resolve("photo.jpg")));
+        listen();send("app.apk");allow("offer",false);ended();
+        permission("unpair");
+        listen();send("revoked.txt");allow("offer",false);ended();
+        assertFalse(Files.exists(inbox.resolve("revoked.txt")));
+    }
+    @Test public void declinedPairDoesNotGrantAnything() throws Exception{
+        listen();left.pair(HOST,bob.pin());allow("pairOffer",false);a.await("error");ended();
+        assertFalse(Files.exists(root.resolve("a/pairs.json")));
+        assertFalse(Files.exists(root.resolve("b/pairs.json")));
+    }
+    @Test public void sameNameDifferentIdentityCannotUseGrant() throws Exception{
+        pair();permission("pairPermission");left.close();
+        left=new Client(()->other,root,"手机",a::add);
+        listen();send("new.txt");
+        assertEquals(other.fingerprint(),b.await("sender").get("fingerprint").getAsString());
+        allow("offer",false);ended();assertFalse(Files.exists(inbox));
+    }
+    @Test public void repeatedWindowAcceptsTwoConnectionsAndStops() throws Exception{
+        right.receive(HOST,false,true);
+        for(int i=0;i<2;i++){
+            assertTrue(b.await("ready").get("continuous").getAsBoolean());
+            send(i+".txt");allow("offer",true);a.await("idle");b.await("result");
+        }
+        b.await("ready");right.cancel();b.await("error");b.await("idle");
+        assertEquals(2,inbox.toFile().list().length);
+    }
+    private final byte[] data=new byte[1024*1024+19];
+    @Test public void textTransferNeedsApprovalAndPreservesQueue()throws Exception{
+        String text="随传 <test>\nhttps://example.org/📚";
+        listen();left.sendText(HOST,bob.pin(),text);allow("offer",true);
+        assertTrue(a.await("result").get("textOnly").getAsBoolean());
+        assertEquals(text,b.await("receivedText").get("text").getAsString());ended();
+        assertEquals(text,Files.readString(inbox.resolve("AnyToss-文字.txt")));
+        left.sendText(HOST,bob.pin()," ".repeat(10));a.await("error");a.await("idle");
+    }
+    private void request(String action,String name)throws Exception{
+        listen();
+        JsonObject m=new JsonObject();
+        m.addProperty("cmd","collab");m.addProperty("host",HOST);m.addProperty("pin",bob.fingerprint());
+        m.addProperty("action",action);m.addProperty("entry",name);
+        left.handle(m,List.of());
+    }
+    @Test public void shareRequiresFreshConsentAndSyncSkipsIdenticalCopies()throws Exception{
+        pair();permission("pairPermission");
+        Path shared=Files.createDirectory(root.resolve("share"));
+        Path doc=Files.writeString(shared.resolve("hello.txt"),"version 1");
+        Files.createDirectory(shared.resolve("private"));
+        Files.writeString(shared.resolve(".hidden"),"hidden");
+        right.share(FolderArchive.local(shared));
+        request("list","");allow("collabOffer",true);
+        assertEquals("[\"hello.txt\"]",a.await("sharedFiles").get("names").toString());ended();
+        request("get","hello.txt");allow("collabOffer",false);a.await("error");ended();
+        assertFalse(Files.exists(root.resolve("sent")));
+        request("get","hello.txt");allow("collabOffer",true);a.await("result");ended();
+        Files.writeString(doc,"version 2");
+        for(int i=0;i<2;i++){request("sync","");allow("collabOffer",true);ended();}
+        assertEquals("version 1",Files.readString(root.resolve("sent/hello.txt")));
+        assertEquals("version 2",Files.readString(root.resolve("sent/hello (1).txt")));
+        assertEquals(2,root.resolve("sent").toFile().list().length);
+        request("list","");JsonObject offer=b.await("collabOffer");right.share(null);
+        right.answer(offer.get("id").getAsString(),true);a.await("error");ended();
+        permission("unpair");request("list","");a.await("error");b.await("error");ended();
+    }
+    @Test public void parallelDestinationsGiveIndependentReceipts()throws Exception{
+        pair();
+        String host2="127.0.0.2";
+        Events c=new Events();
+        try(Client third=new Client(()->other,root.resolve("third"),"平板",c::add,root.resolve("c"))){
+            third.receive(host2,false);c.await("ready");left.pair(host2,other.pin());
+            third.answer(c.await("pairOffer").get("id").getAsString(),true);a.await("idle");c.await("idle");
+            listen();third.receive(host2,false);c.await("ready");
+            JsonObject m=new JsonObject();m.addProperty("cmd","sendMany");
+            JsonArray targets=new JsonArray();m.add("targets",targets);
+            for(Lan.Identity identity:List.of(bob,other)){
+                JsonObject t=new JsonObject();t.addProperty("host",identity==bob?HOST:host2);
+                t.addProperty("pin",identity.fingerprint());targets.add(t);
+            }
+            left.handle(m,List.of(new Item("group.txt",()->new ByteArrayInputStream(new byte[]{42}))));
+            JsonObject first=b.await("offer"),second=c.await("offer");
+            right.answer(first.get("id").getAsString(),true);third.answer(second.get("id").getAsString(),false);
+            assertEquals(Set.of("DELIVERED","REFUSED"),Set.of(a.await("groupResult").get("state").getAsString(),a.await("groupResult").get("state").getAsString()));
+            assertEquals(1,a.await("groupDone").get("done").getAsInt());ended();c.await("idle");
+            assertTrue(Files.exists(inbox.resolve("group.txt")));assertFalse(Files.exists(root.resolve("third/group.txt")));
+        }
+    }
+    private Path interrupt() throws Exception{
+        new Random(12).nextBytes(data);
+        AtomicInteger opens=new AtomicInteger();
+        listen();
+        left.send(HOST,bob.pin(),List.of(new Item("film.mp4",()->new ByteArrayInputStream(data,0,
+                opens.incrementAndGet()==1?data.length:393216))));
+        allow("offer",true);a.await("error");b.await("error");ended();
+        assertFalse(Files.exists(inbox.resolve("film.mp4")));
+        try(var paths=Files.list(inbox.resolve(".anytoss-parts"))){
+            Path part=paths.findFirst().orElseThrow();
+            assertEquals(393216,Files.size(part));return part;
+        }
+    }
+    private void retry(boolean resumed) throws Exception{
+        listen();left.send(HOST,bob.pin(),List.of(new Item("film.mp4",()->new ByteArrayInputStream(data))));
+        allow("offer",true);
+        boolean skipped=false;
+        for(;;){
+            JsonObject e=a.queue.poll(6,TimeUnit.SECONDS);assertNotNull(e);
+            if(e.has("text")&&e.get("text").getAsString().contains("已跳过 393216"))skipped=true;
+            if(e.get("kind").getAsString().equals("result")){
+                assertEquals("DELIVERED",e.get("state").getAsString());break;
+            }
+            assertNotEquals(e.toString(),"error",e.get("kind").getAsString());
+        }
+        ended();assertEquals(resumed,skipped);
+        assertArrayEquals(data,Files.readAllBytes(inbox.resolve("film.mp4")));
+    }
+    @Test public void resumeAcrossRestart() throws Exception{
+        interrupt();right.close();right=receiver();retry(true);
+        assertEquals(1,inbox.toFile().list().length);
+    }
+    @Test public void corruptPrefixRestartsFromZero() throws Exception{
+        Path part=interrupt();Files.write(part,new byte[393216]);retry(false);
+    }
+    @Test public void differentSenderStartsFromZeroAndCacheIsClearable() throws Exception{
+        Path part=interrupt();left.close();left=new Client(()->other,root,"手机",a::add);
+        retry(false);assertTrue(Files.exists(part));
+        Partials.clear(inbox);assertFalse(Files.exists(part));assertTrue(Files.exists(inbox.resolve("film.mp4")));
+    }
+
+    @Test public void relayTransfersEndToEndAndRejectsBadInputsAndWrongPeer() throws Exception{
+        pair();
+        // Invalid endpoints and rooms are rejected before connecting.
+        assertThrows(IOException.class,()->Relay.join("127.0.0.1:4433","a".repeat(32),false,s->{}));
+        assertThrows(IOException.class,()->Relay.join("relay.example.org:4433","not-hex",false,s->{}));
+
+        // Spin up a local TLS rendezvous server using a test certificate with SAN=DNS:relay.test.
+        Path ksPath=root.resolve("relay.p12");
+        String pass="relaypass";
+        String exe=File.separatorChar=='\\'?"keytool.exe":"keytool";
+        Path keytool=Path.of(System.getProperty("java.home"),"bin",exe);
+        Process p=new ProcessBuilder(keytool.toString(),"-genkeypair","-alias","relay","-dname","CN=relay.test",
+                "-ext","SAN=dns:relay.test","-keyalg","EC","-groupname","secp256r1","-validity","1",
+                "-storetype","PKCS12","-keystore",ksPath.toString(),"-storepass",pass).start();
+        assertEquals(0,p.waitFor());
+        KeyStore ks=KeyStore.getInstance("PKCS12");
+        try(InputStream in=Files.newInputStream(ksPath)){ks.load(in,pass.toCharArray());}
+        KeyManagerFactory kmf=KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(ks,pass.toCharArray());
+        TrustManagerFactory tmf=TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(ks);
+        SSLContext serverCtx=SSLContext.getInstance("TLS");
+        serverCtx.init(kmf.getKeyManagers(),null,null);
+        SSLContext clientCtx=SSLContext.getInstance("TLS");
+        clientCtx.init(null,tmf.getTrustManagers(),null);
+
+        ExecutorService relayPool=Executors.newCachedThreadPool();
+        Map<String,Socket> waiting=new ConcurrentHashMap<>();
+        try(SSLServerSocket relay=(SSLServerSocket)serverCtx.getServerSocketFactory()
+                .createServerSocket(0,8,InetAddress.getByName("127.0.0.1"))){
+            int relayPort=relay.getLocalPort();
+            relayPool.submit(()->{
+                while(!relay.isClosed()){
+                    try{
+                        Socket s=relay.accept();
+                        relayPool.submit(()->{
+                            try{
+                                DataInputStream in=new DataInputStream(s.getInputStream());
+                                byte[] hdr=new byte[36];in.readFully(hdr);
+                                String text=new String(hdr,StandardCharsets.US_ASCII);
+                                String room=text.substring(4);
+                                Socket peer;
+                                synchronized(waiting){
+                                    peer=waiting.remove(room);
+                                    if(peer==null){waiting.put(room,s);return;}
+                                }
+                                s.getOutputStream().write('+');s.getOutputStream().flush();
+                                peer.getOutputStream().write('+');peer.getOutputStream().flush();
+                                relayPool.submit(()->{try{s.getInputStream().transferTo(peer.getOutputStream());peer.shutdownOutput();}catch(IOException ignored){}});
+                                relayPool.submit(()->{try{peer.getInputStream().transferTo(s.getOutputStream());s.shutdownOutput();}catch(IOException ignored){}});
+                            }catch(IOException ignored){try{s.close();}catch(IOException e){}}
+                        });
+                    }catch(IOException ignored){break;}
+                }
+            });
+            Lan.Tunnel localTunnel=(ep,room,receiver,reg)->Relay.join(ep,room,receiver,reg,
+                    clientCtx.getSocketFactory(),new InetSocketAddress("127.0.0.1",relayPort));
+            left.relayTunnel(localTunnel);
+            right.relayTunnel(localTunnel);
+
+            // 1. Paired end-to-end TLS-inside-TLS file delivery.
+            String room1="0123456789abcdef0123456789abcdef";
+            JsonObject rx=new JsonObject();
+            rx.addProperty("cmd","relayReceive");rx.addProperty("host","relay.test:"+relayPort);
+            rx.addProperty("pin",alice.fingerprint());rx.addProperty("entry",room1);
+            right.handle(rx,List.of());
+            JsonObject tx=new JsonObject();
+            tx.addProperty("cmd","relaySend");tx.addProperty("host","relay.test:"+relayPort);
+            tx.addProperty("pin",bob.fingerprint());tx.addProperty("entry",room1);
+            byte[] payload="cross-network-e2e-payload".getBytes(StandardCharsets.UTF_8);
+            left.handle(tx,List.of(new Item("remote.txt",()->new ByteArrayInputStream(payload))));
+            JsonObject ev;
+            while((ev=b.queue.poll(5,TimeUnit.SECONDS))!=null){
+                if("error".equals(ev.get("kind").getAsString()))fail("receiver error: "+ev+" | sender: "+a.queue);
+                if("offer".equals(ev.get("kind").getAsString())){
+                    right.answer(ev.get("id").getAsString(),true);break;
+                }
+            }
+            assertNotNull("Missing offer | sender: "+a.queue,ev);
+            assertEquals("DELIVERED",a.await("result").get("state").getAsString());
+            assertEquals("SAVED",b.await("result").get("state").getAsString());
+            ended();
+            assertArrayEquals(payload,Files.readAllBytes(inbox.resolve("remote.txt")));
+
+            // 2. Unpaired third party cannot impersonate alice on the relay.
+            String room2="fedcba9876543210fedcba9876543210";
+            rx.addProperty("entry",room2);
+            right.handle(rx,List.of());
+            try(Lan rogue=new Lan().tunnel(localTunnel)){
+                assertThrows(IOException.class,()->rogue.relaySend("relay.test:"+relayPort,room2,bob.fingerprint(),
+                        List.of(new Item("spoof.txt",()->new ByteArrayInputStream(new byte[]{1}))),
+                        new Transfer.Observer(){public void accept(String t){}},other,"冒充者"));
+            }
+            b.await("error");b.await("idle");
+            assertFalse(Files.exists(inbox.resolve("spoof.txt")));
+        }finally{
+            relayPool.shutdownNow();
+        }
+    }
+}

@@ -1,4 +1,5 @@
-# Run with PowerShell 7, a complete JDK 17 or 21, and .NET SDK 9.
+﻿# Run with PowerShell 7, a complete JDK 17 or 21, and .NET SDK 9.
+param([switch]$LocalTest)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 Push-Location $root
@@ -12,7 +13,13 @@ try {
     if ($LASTEXITCODE) { throw 'Java build failed' }
 
     $version = (ConvertFrom-StringData (Get-Content -Raw core/src/main/resources/anytoss-version.properties)).version
-    $target = Join-Path $root "dist/AnyToss-$version-Windows-x64"
+    if($version -notmatch '^\d+\.\d+\.\d+$'){throw 'Invalid version'}
+    $out = if($LocalTest){"dist/local/$version"}else{"dist"}
+    $target = Join-Path $root "$out/AnyToss-$version-Windows-x64"
+    if(Test-Path $target){
+        $backup=Join-Path $root ("build/previous-" + [guid]::NewGuid())
+        Move-Item -LiteralPath $target -Destination $backup
+    }
     $zip = "$target.zip"
     $runtime = Join-Path $target 'runtime'
     $null = New-Item -ItemType Directory -Force -Path $target
@@ -22,7 +29,7 @@ try {
         & $jlink --add-modules java.base,java.desktop,java.logging,jdk.unsupported,jdk.charsets,jdk.crypto.ec,jdk.crypto.mscapi --strip-debug --no-header-files --no-man-pages --compress=2 --output $runtime
         if ($LASTEXITCODE) { throw 'JDK runtime build failed' }
     }
-    foreach ($name in 'AnyToss.exe','AnyToss.jar','ui/index.html','ui/app.js','ui/styles.css','ui/art.js','runtime/bin/keytool.exe','runtime/bin/java.exe') {
+    foreach ($name in 'AnyToss.exe','AnyToss.jar','ui/index.html','ui/app.js','ui/collab.js','ui/i18n.js','ui/styles.css','ui/art.js','runtime/bin/keytool.exe','runtime/bin/java.exe') {
         if (!(Test-Path -LiteralPath (Join-Path $target $name))) { throw "Missing $name" }
     }
     & "$runtime/bin/java.exe" -jar "$target/AnyToss.jar"
@@ -32,6 +39,14 @@ try {
     $licenses = New-Item -Force -ItemType Directory (Join-Path $target 'licenses')
     Copy-Item third-party/* -Destination $licenses
     if(Test-Path LICENSE){Copy-Item LICENSE -Destination $target}
+    if(Test-Path agent/anytoss_mcp.py){
+        $agentDir=New-Item -ItemType Directory -Path "$target/agent" -Force
+        Copy-Item agent/*.py,agent/*.md -Exclude 'test*' -Destination $agentDir
+    }
+    if(Test-Path relay/anytoss_relay.py){
+        $relayDir=New-Item -ItemType Directory -Path "$target/relay" -Force
+        Copy-Item relay/*.py,relay/*.md -Exclude 'test*' -Destination $relayDir
+    }
     $nuget = if($env:NUGET_PACKAGES){$env:NUGET_PACKAGES}else{Join-Path $HOME '.nuget/packages'}
     Copy-Item "$nuget/microsoft.netcore.app.runtime.win-x64/9.0.23/LICENSE.TXT" "$licenses/dotnet.txt"
     Copy-Item "$nuget/microsoft.netcore.app.runtime.win-x64/9.0.23/THIRD-PARTY-NOTICES.TXT" "$licenses/dotnet-notices.txt"
@@ -40,7 +55,7 @@ try {
     Copy-Item "$nuget/microsoft.web.webview2/1.0.4402.50/NOTICE.txt" "$licenses/webview2-notices.txt"
     @(
         "AnyToss · 随传 | Windows x64 | $version"
-        "Source under MPL-2.0: https://github.com/JY-Johnson/AnyToss/tree/v$version"
+        $(if($LocalTest){'Local test build | MPL-2.0'}else{"Source under MPL-2.0: https://github.com/JY-Johnson/AnyToss/tree/v$version"})
         'ZXing Core 3.5.4: Apache License 2.0, https://github.com/zxing/zxing'
         '解压整个目录后启动 AnyToss.exe。需要 Windows 系统组件 Microsoft Edge WebView2 Runtime。'
         'OpenJDK legal notices are included in runtime/legal/.'

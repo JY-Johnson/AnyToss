@@ -1,11 +1,23 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <application android:label="@string/app_name" android:allowBackup="false"
         android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"
         android:dataExtractionRules="@xml/data_rules"
         android:fullBackupContent="@xml/legacy_backup"
         android:usesCleartextTraffic="false" android:theme="@style/App">
+        <service android:name=".TransferService" android:exported="false"
+            android:stopWithTask="true" android:foregroundServiceType="dataSync"/>
+        <service android:name=".NotificationShare" android:exported="false"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
         <provider android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.capture" android:exported="false"
             android:grantUriPermissions="true">

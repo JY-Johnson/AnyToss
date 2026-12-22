@@ -40,12 +40,20 @@ final class WindowBridge {
         String pass=config.get("password").getAsString();
         String label=config.get("name").getAsString();
         Files.createDirectories(data);
-        try(Client client=new Client(()->Main.loadIdentity(data.resolve("identity.p12"),pass),inbox,label,System.out::println);
+        try(Client client=new Client(()->Main.loadIdentity(data.resolve("identity.p12"),pass),inbox,label,System.out::println,data);
             Updates updates=Updates.create(data,false,client,(path,asset)->client.event("installWindows",
                     "version",asset.version(),"sha256",asset.hash()))) {
             for(String line;(line=input.readLine())!=null;){
                 try {
                     JsonObject request=JsonParser.parseString(line).getAsJsonObject();
+                    if("shareDirectory".equals(request.get("cmd").getAsString())){
+                        String dir=request.get("path").getAsString();
+                        client.share(dir.isEmpty()?null:FolderArchive.local(Path.of(dir)));
+                        continue;
+                    }
+                    if("collab".equals(request.get("cmd").getAsString())){
+                        client.handle(request,Collections.emptyList());continue;
+                    }
                     if(request.get("cmd").getAsString().startsWith("update")){
                         updates.handle(request);
                         continue;
@@ -62,7 +70,7 @@ final class WindowBridge {
                     }
                     if(request.has("folder")&&!request.get("folder").isJsonNull()){
                         Path folder=Path.of(request.get("folder").getAsString());
-                        client.sendFolder(request.get("host").getAsString(),request.get("pin").getAsString(),
+                        client.sendFolder(request.get("host").getAsString(),Client.port(request),request.get("pin").getAsString(),
                                 folder.getFileName()+".zip",FolderArchive.local(folder),data);
                         continue;
                     }

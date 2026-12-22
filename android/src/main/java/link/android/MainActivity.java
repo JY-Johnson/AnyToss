@@ -28,9 +28,10 @@ public final class MainActivity extends Activity {
     private final List<Transfer.Item> files=new ArrayList<>();
     private WebView web;
     private Client client;
+    private AndroidOptions options;
     private Updates updates;
     private Path inbox, exporting;
-    private boolean ready, busy, foreground;
+    private boolean ready, busy, foreground, ongoing;
     private final List<String> beforeReady=new ArrayList<>();
     private Intent shared;
     private Uri folder;
@@ -42,9 +43,11 @@ public final class MainActivity extends Activity {
         if(state!=null&&state.getString("capture")!=null)
             capture=new File(new File(getCacheDir(),"connection-code"),new File(state.getString("capture")).getName());
         inbox=getFilesDir().toPath().resolve("Inbox");
-        shared=getIntent();
+        if(state==null)shared=getIntent();
         client=new Client(()->new ReceiverKey().create(),inbox,Build.MODEL,
-                json->runOnUiThread(()->emit(json)));
+                json->runOnUiThread(()->emit(json)),getFilesDir().toPath());
+        options=new AndroidOptions(this,client,io,inbox,
+                root->tree(root,DocumentsContract.getTreeDocumentId(root)));
         updates=Updates.create(getCacheDir().toPath(),true,client,this::installUpdate);
         web=new WebView(this);
         FrameLayout root=new FrameLayout(this);
@@ -78,7 +81,7 @@ public final class MainActivity extends Activity {
                     String mime=switch(asset){
                         case "index.html" -> "text/html";
                         case "styles.css" -> "text/css";
-                        case "app.js","art.js" -> "application/javascript";
+                        case "app.js","art.js","collab.js","i18n.js" -> "application/javascript";
                         default -> null;
                     };
                     if(mime!=null) try{
@@ -98,7 +101,7 @@ public final class MainActivity extends Activity {
 
     public final class Bridge {
         @JavascriptInterface public void post(String data){
-            if(data.length()>4096)return;
+            if(data.length()>128*1024)return;
             runOnUiThread(()->{
                 if(isDestroyed()||! (ORIGIN+"index.html").equals(web.getUrl()))return;
                 try { command(JsonParser.parseString(data).getAsJsonObject()); }
@@ -112,13 +115,27 @@ public final class MainActivity extends Activity {
         if(!ready){beforeReady.add(json);return;}
         JsonObject event=JsonParser.parseString(json).getAsJsonObject();
         String kind=event.get("kind").getAsString();
-        if(kind.equals("result")&&"DELIVERED".equals(event.get("state").getAsString())){
-            if(folder!=null)folder=null;
-            else if(!files.isEmpty())files.remove(0);
+        if(kind.equals("result")){
+            String state=event.get("state").getAsString();
+            if("DELIVERED".equals(state)&&!(event.has("textOnly")&&event.get("textOnly").getAsBoolean())){
+                if(folder!=null)folder=null;
+                else if(!files.isEmpty())files.remove(0);
+            }
+            if(("SAVED".equals(state)||"SAVED_ACK_FAILED".equals(state))&&event.has("file")&&!event.get("file").isJsonNull())
+                options.export(event.get("file").getAsString());
         }
         if(kind.equals("idle")){
+            TransferService.end(this,client);
+            ongoing=false;
             busy=false;
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+        if(ongoing){
+            switch(kind){
+                case "offer","pairOffer","collabOffer" -> TransferService.update(client,"有新请求，点此返回确认");
+                case "ready" -> TransferService.update(client,"正在等待设备连接");
+                case "status","item" -> TransferService.update(client,"正在处理传输任务");
+            }
         }
         web.evaluateJavascript("window.onHost("+json+")",null);
     }
@@ -126,6 +143,12 @@ public final class MainActivity extends Activity {
     private void command(JsonObject m) {
         String cmd=m.get("cmd").getAsString();
         switch(cmd){
+            case "enableBackground" -> {
+                if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                        !=android.content.pm.PackageManager.PERMISSION_GRANTED){
+                    requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},91);
+                }else client.event("background","enabled",TransferService.available(this));
+            }
             case "updateStatus","updateCheck","updateDownload","updateInstall" -> {
                 if(cmd.equals("updateInstall")&&(busy||!foreground||!files.isEmpty()||folder!=null)){
                     client.event("notice","text","请先完成传输或移除待发文件");return;
@@ -158,14 +181,39 @@ public final class MainActivity extends Activity {
             }
             case "clear" -> { if(!busy){files.clear();folder=null;publishFiles();} }
             case "inbox" -> {if(!busy)showInbox();}
-            case "send","receive" -> {
-                if(busy||!foreground){client.event("idle");return;}
+            case "androidOptions" -> {if(!busy&&foreground)options.show();}
+            case "clipboardRead" -> {
+                if(!foreground||!hasWindowFocus())return;
+                ClipData clip=getSystemService(ClipboardManager.class).getPrimaryClip();
+                draft("clipboard",clip==null||clip.getItemCount()==0?null:clip.getItemAt(0).getText());
+            }
+            case "clipboardWrite" -> {
+                if(!foreground||!hasWindowFocus())return;
+                String value=m.get("text").getAsString();
+                if(value.isEmpty()||value.length()>16384)throw new IllegalArgumentException();
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("AnyToss",value));
+                if(Build.VERSION.SDK_INT<33)client.event("notice","text","已复制到剪贴板");
+            }
+            case "send","sendText","sendMany","receive","pair","collab","relaySend","relayReceive" -> {
+                if(busy){client.event("notice","text","请先完成当前任务");return;}
+                if(!foreground){client.event("idle");return;}
+                if(("sendMany".equals(cmd)||"relaySend".equals(cmd))&&folder!=null){
+                    client.event("notice","text","群发和跨网发送请先选择普通文件");client.event("idle");return;
+                }
                 busy=true;
-                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                if(cmd.equals("send")&&folder!=null){
-                    client.sendFolder(m.get("host").getAsString(),m.get("pin").getAsString(),
-                            archiveName,tree(folder,DocumentsContract.getTreeDocumentId(folder)),getCacheDir().toPath());
-                }else client.handle(m,files);
+                try{
+                    if(m.has("background")&&m.get("background").getAsBoolean()){
+                        ongoing=TransferService.begin(this,client);
+                        if(!ongoing)client.event("notice","text","后台任务不可用，请保持前台并检查通知权限");
+                    }
+                    if(!ongoing)getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    if(cmd.equals("send")&&folder!=null){
+                        client.sendFolder(m.get("host").getAsString(),Client.port(m),m.get("pin").getAsString(),
+                                archiveName,tree(folder,DocumentsContract.getTreeDocumentId(folder)),getCacheDir().toPath());
+                    }else client.handle(m,files);
+                }catch(RuntimeException e){
+                    client.event("idle");throw e;
+                }
             }
             case "scan" -> {if(foreground)client.scan();}
             default -> client.handle(m,files);
@@ -342,10 +390,26 @@ public final class MainActivity extends Activity {
         return list;
     }
 
+    private void draft(String kind,CharSequence value){
+        if(value==null||value.length()>16384||value.toString().trim().isEmpty()){
+            client.event("notice","text","请选择 1 至 16384 个字符的文字或链接");return;
+        }
+        client.event(kind,"text",value.toString());
+    }
+
     private void acceptShare(Intent intent){
         if(!Intent.ACTION_SEND.equals(intent.getAction())&&!Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction()))return;
         if(busy){client.event("notice","text","请等当前任务结束后再分享");return;}
-        try {select(documents(intent));}
+        try {
+            ClipData clip=intent.getClipData();
+            if(Intent.ACTION_SEND.equals(intent.getAction())&&!intent.hasExtra(Intent.EXTRA_STREAM)
+                    &&(clip==null||clip.getItemCount()==1&&clip.getItemAt(0).getUri()==null)){
+                CharSequence text=intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+                if(text==null&&clip!=null)text=clip.getItemAt(0).getText();
+                if(text!=null){draft("sharedText",text);return;}
+            }
+            select(documents(intent));
+        }
         catch(RuntimeException e){client.event("notice","text","请分享本地照片或文件");}
     }
 
@@ -358,6 +422,7 @@ public final class MainActivity extends Activity {
         super.onActivityResult(request,result,data);
         if(request==PHOTO||request==CODE_IMAGE){readCode(request,result,data);return;}
         if(result!=RESULT_OK||data==null)return;
+        if(options.selected(request,data))return;
         if(request==PICK){select(documents(data));return;}
         if(request==FOLDER&&data.getData()!=null){selectFolder(data.getData());return;}
         if(request!=EXPORT||exporting==null||data.getData()==null)return;
@@ -399,10 +464,16 @@ public final class MainActivity extends Activity {
     private void handleBack(){
         if(!ready){finish();return;}
         web.evaluateJavascript("window.appBack()",result->{
-            if(!"true".equals(result))finish();
+            if(!"true".equals(result)){
+                if(ongoing)moveTaskToBack(true);else finish();
+            }
         });
     }
 
+    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){
+        super.onRequestPermissionsResult(code,permissions,grants);
+        if(code==91)client.event("background","enabled",grants.length>0&&grants[0]==android.content.pm.PackageManager.PERMISSION_GRANTED&&TransferService.available(this));
+    }
     @Override protected void onStart(){super.onStart();foreground=true;}
     private void systemTheme(Configuration config){
         client.event("systemTheme","dark",(config.uiMode&Configuration.UI_MODE_NIGHT_MASK)==Configuration.UI_MODE_NIGHT_YES);
@@ -414,11 +485,12 @@ public final class MainActivity extends Activity {
     @Override protected void onStop(){
         foreground=false;
         if(ready)client.event("scanned");
-        if(!isChangingConfigurations())client.cancel();
+        if(!isChangingConfigurations()&&!ongoing)client.cancel();
         super.onStop();
     }
     @Override protected void onDestroy(){
         ready=false;
+        TransferService.end(this,client);
         updates.close();
         client.close();
         io.shutdownNow();

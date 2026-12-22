@@ -54,6 +54,40 @@ sealed partial class TossWindow {
         await Wait("document.querySelector('.glass.night') && typeof addresses!=='undefined' && addresses.length");
         await AssertJs("return skin===1 && scheme===2","theme saved");
         await AssertJs("""
+            const has=id=>!!document.querySelector('[data-go="'+id+'"]')
+            activate('page:4')
+            if(!has('windowsSettings'))return 'settings'
+            activate('page:1')
+            if(!has('androidDevices'))return 'android'
+            activate('page:0')
+            if(!has('compose'))return 'compose'
+            const previous=pairs
+            pairs=[0,1].map(i=>({host:'192.168.31.'+(i+3),fingerprint:String(i).repeat(64),label:'测试 '+i}))
+            files=['样例.txt'];draw()
+            const group=has('group')
+            files=[];pairs=previous;draw()
+            if(!group)return 'group'
+            activate('compose')
+            if(!document.querySelector('#draftText')||!has('clipboardRead'))return 'compose modal'
+            activate('close')
+            pairs=[{host:'192.168.31.10',fingerprint:'a'.repeat(64),label:'测试设备'}]
+            activate('relay')
+            if(!document.querySelector('#relayHost')||!document.querySelector('#relayRoom')?.value.match(/^[0-9a-f]{32}$/))return 'relay modal'
+            activate('close')
+            activate('shareBrowse')
+            if(!has('collabList')||!has('collabSync'))return 'share modal'
+            activate('close')
+            onHost({kind:'collabOffer',id:'cid',action:'list',entry:'',peer:'测试设备',fingerprint:'a'.repeat(64)})
+            if(modal!=='offer'||!document.querySelector('.sheet').textContent.includes('共享目录请求'))return 'collab offer'
+            onHost({kind:'dismiss'})
+            activate('lang')
+            if(window.AnyTossI18n.get()!=='en'||document.documentElement.lang!=='en')return 'i18n en'
+            activate('lang')
+            if(window.AnyTossI18n.get()!=='zh')return 'i18n zh'
+            pairs=previous;draw()
+            return true
+            ""","Windows settings, Android tools, text, group, relay, share and i18n");
+        await AssertJs("""
             activate('page:4')
             if(!document.querySelector('#autoCheck').checked||document.querySelector('#autoDownload').checked)return 'update defaults'
             document.querySelector('#autoCheck').click()

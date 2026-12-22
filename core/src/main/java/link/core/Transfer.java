@@ -19,6 +19,9 @@ public final class Transfer {
     public interface Source { InputStream open() throws IOException; }
     public interface Approval { boolean allow(Offer offer) throws IOException; }
     public interface Observer extends Consumer<String> {
+        default void sender(String host,String fingerprint,String name) {}
+        default boolean confirmPair(String host,String fingerprint,String name) throws IOException {return false;}
+        default void paired(String host,String fingerprint,String name) throws IOException {}
         default void verified(String fingerprint) {}
         default void progress(long bytes, long size, long bytesPerSecond) {}
         default void item(String name, int index, int count) {}
@@ -100,7 +103,7 @@ public final class Transfer {
         return offer;
     }
 
-    private static void copy(InputStream in, OutputStream out, long left, Consumer<String> status) throws IOException {
+    private static void copy(InputStream in, OutputStream out, long left,long offset, Consumer<String> status) throws IOException {
         byte[] buf = new byte[BUFFER];
         long total = left, start = System.nanoTime(), last = start;
         while (left > 0) {
@@ -112,7 +115,7 @@ public final class Transfer {
             if (status instanceof Observer observer) {
                 long now = System.nanoTime();
                 if (left == 0 || now - last >= 150_000_000L) {
-                    observer.progress(total-left, total, (long)((total-left)*1e9 / Math.max(1, now-start)));
+                    observer.progress(offset+total-left, offset+total, (long)((total-left)*1e9 / Math.max(1, now-start)));
                     last = now;
                 }
             }
@@ -121,16 +124,35 @@ public final class Transfer {
 
     static Result send(DataInputStream in, DataOutputStream out, Offer offer, Source source,
                        Consumer<String> status) throws IOException {
+        return send(in,out,offer,source,status,false);
+    }
+    static Result send(DataInputStream in,DataOutputStream out,Offer offer,Source source,
+                       Consumer<String> status,boolean modern) throws IOException {
         writeOffer(out, offer);
         status.accept("等待对方确认接收");
         int reply = in.readUnsignedByte();
         if (reply == REFUSE) return new Result(State.REFUSED, offer, null);
         if (reply != ACCEPT) throw new IOException("对端未能接收");
-        status.accept("对方已同意，正在发送");
-        try (InputStream data = source.open()) {
-            copy(data, out, offer.size(), status);
+        long offset=modern?in.readLong():0;
+        if(offset<0||offset>offer.size())throw new IOException("续传位置无效");
+        InputStream opened=source.open();
+        try {
+            if(offset>0){
+                status.accept("正在核对续传位置");
+                String expected=in.readUTF();
+                boolean match=prefix(opened,offset).equals(expected);
+                if(!match){
+                    opened.close();
+                    opened=source.open();
+                    offset=0;
+                }
+                out.writeBoolean(match);out.flush();
+            }
+            status.accept(offset==0?"对方已同意，正在发送":"继续发送 · 已跳过 "+offset+" 字节");
+            InputStream data=opened;
+            copy(data, out, offer.size()-offset, offset,status);
             if (data.read() != -1) throw new IOException("源文件变长，请重新选择");
-        }
+        }finally{opened.close();}
         // Once END might have reached the peer, a disconnect cannot establish failure.
         try {
             out.writeInt(END);
@@ -161,6 +183,24 @@ public final class Transfer {
 
     static Result receive(DataInputStream in, DataOutputStream out, Path inbox, Approval approval,
                           Consumer<String> status) throws IOException {
+        return receive(in,out,inbox,approval,status,null);
+    }
+
+    private static String prefix(InputStream in,long length) throws IOException {
+        MessageDigest hash=digest();
+        byte[] buf=new byte[BUFFER];
+        while(length>0){
+            if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();
+            int n=in.read(buf,0,(int)Math.min(length,buf.length));
+            if(n<0)throw new EOFException("源文件长度已变化");
+            hash.update(buf,0,n);
+            length-=n;
+        }
+        return hex(hash.digest());
+    }
+
+    static Result receive(DataInputStream in,DataOutputStream out,Path inbox,Approval approval,
+                          Consumer<String> status,String sender) throws IOException {
         Offer offer = readOffer(in);
         if (!approval.allow(offer)) {
             out.writeByte(REFUSE);
@@ -170,25 +210,40 @@ public final class Transfer {
         Path saved;
         try {
             Files.createDirectories(inbox);
-            if (inbox.toFile().getUsableSpace() < offer.size() + 1024 * 1024)
+            Path part=sender==null?null:Partials.prepare(inbox,sender,offer);
+            long offset=part!=null&&Files.exists(part,LinkOption.NOFOLLOW_LINKS)?Files.size(part):0;
+            if (inbox.toFile().getUsableSpace() < offer.size()-offset + 1024 * 1024)
                 throw new IOException("收件箱空间不足");
-            Path part = Files.createTempFile(inbox, ".anytoss-", ".part");
+            if(part==null)part=Files.createTempFile(inbox, ".anytoss-", ".part");
+            boolean retain=sender!=null;
             try {
                 out.writeByte(ACCEPT);
-                out.flush();
-                status.accept("正在接收");
-                try (OutputStream file = Files.newOutputStream(part)) {
-                    copy(in, file, offer.size(), status);
+                if(sender!=null)out.writeLong(offset);
+                if(offset>0){
+                    status.accept("正在校验已有片段");
+                    try(InputStream existing=Files.newInputStream(part,LinkOption.NOFOLLOW_LINKS)){
+                        out.writeUTF(prefix(existing,offset));
+                    }
                 }
+                out.flush();
+                if(offset>0&&!in.readBoolean())offset=0;
+                status.accept(offset==0?"正在接收":"继续接收 · 已保留 "+offset+" 字节");
+                try (OutputStream file = Files.newOutputStream(part,StandardOpenOption.WRITE,StandardOpenOption.CREATE,
+                        offset==0?StandardOpenOption.TRUNCATE_EXISTING:StandardOpenOption.APPEND,LinkOption.NOFOLLOW_LINKS)) {
+                    copy(in, file, offer.size()-offset,offset,status);
+                }
+                retain=false;
                 if (in.readInt() != END) throw new IOException("传输结束标记无效");
                 status.accept("正在回读校验");
-                Offer actual = measure(offer.id(), offer.name(), () -> Files.newInputStream(part));
+                Path completed=part;
+                Offer actual = measure(offer.id(), offer.name(), () -> Files.newInputStream(completed,LinkOption.NOFOLLOW_LINKS));
                 if (actual.size() != offer.size() || !actual.sha256().equals(offer.sha256()))
                     throw new IOException("文件校验失败");
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
                 saved = commit(part, inbox, offer.name());
             } finally {
-                Files.deleteIfExists(part);
+                if(!retain||Files.isRegularFile(part,LinkOption.NOFOLLOW_LINKS)&&Files.size(part)==0)Files.deleteIfExists(part);
+                if(sender!=null)Partials.removeEmpty(part.getParent());
             }
         } catch (IOException failure) {
             try { out.writeByte(FAILED); out.flush(); }

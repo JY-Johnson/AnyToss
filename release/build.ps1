@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][ValidateLength(1,2048)][string]$Notes)
+param([Parameter(Mandatory)][ValidateLength(1,2048)][string]$Notes,[switch]$LocalTest)
 $ErrorActionPreference='Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
@@ -14,12 +14,14 @@ try {
     $v=$info.version
     if($v -notmatch '^\d+\.\d+\.\d+$'){throw 'Invalid version'}
     if(!$env:JAVA_HOME){$env:JAVA_HOME=Split-Path -Parent (Split-Path -Parent (Get-Command javac.exe).Source)}
-    $apk="dist/AnyToss-$v.apk"
-    $zip="dist/AnyToss-$v-Windows-x64.zip"
+    $out=if($LocalTest){"dist/local/$v"}else{"dist"}
+    $apk="$out/AnyToss-$v.apk"
+    $zip="$out/AnyToss-$v-Windows-x64.zip"
     $signer=Join-Path $env:ANDROID_HOME 'build-tools/35.0.0/apksigner.bat'
     .\gradlew.bat --configure-on-demand :desktop:test -Plarge :android:assembleRelease :android:lintRelease
     if($LASTEXITCODE){throw 'Gradle failed'}
-    & .\windows\package.ps1
+    & .\windows\package.ps1 -LocalTest:$LocalTest
+    Copy-Item release/install.ps1 -Destination $out
     try {
         $env:ANYTOSS_SIGN_PASSWORD=[Text.Encoding]::UTF8.GetString((Read-SigningBytes 'android.dpapi'))
         & $signer sign --ks "$dir/android.p12" --ks-key-alias anytoss --ks-pass env:ANYTOSS_SIGN_PASSWORD --v4-signing-enabled false --out $apk android/build/outputs/apk/release/android-release-unsigned.apk
@@ -43,9 +45,14 @@ try {
         }
         $signature=$key.SignData($bytes,[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.DSASignatureFormat]::Rfc3279DerSequence)
         @{payload=[Convert]::ToBase64String($bytes);signature=[Convert]::ToBase64String($signature)} |
-            ConvertTo-Json -Compress | Set-Content -Encoding utf8NoBOM dist/anytoss.json
+            ConvertTo-Json -Compress | Set-Content -Encoding utf8NoBOM "$out/anytoss.json"
     } finally { $key.Dispose() }
-    Get-Item $apk,$zip,dist/anytoss.json | ForEach-Object {
+    Get-Item $apk,$zip,"$out/anytoss.json" | ForEach-Object {
         (Get-FileHash $_.FullName).Hash.ToLowerInvariant()+'  '+$_.Name
-    } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+    } | Set-Content -Encoding ascii "$out/SHA256SUMS.txt"
+    $pkg="$out/AnyToss-$v-Windows-x64"
+    javac -encoding UTF-8 -cp "$pkg/AnyToss.jar" -d build/verify release/VerifyRelease.java
+    if($LASTEXITCODE){throw 'Verifier build failed'}
+    & "$pkg/runtime/bin/java.exe" -cp "$pkg/AnyToss.jar;build/verify" link.core.VerifyRelease $out
+    if($LASTEXITCODE){throw 'Signed manifest verification failed'}
 } finally { Pop-Location }

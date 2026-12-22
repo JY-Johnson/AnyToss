@@ -7,7 +7,7 @@ import java.nio.file.*;
 public final class VerifyRelease {
     public static void main(String[] args) throws Exception {
         boolean live=args.length==1&&args[0].equals("--live");
-        Path dist=Path.of("dist");
+        Path dist=Path.of(args.length==1&&!live?args[0]:"dist");
         byte[] envelope;
         if(live){
             try(InputStream in=Updates.open(Updates.LATEST)){

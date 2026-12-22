@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  core-and-python:
+    name: Core JVM, Android & Python Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run Python Agent MCP & Relay tests
+        run: |
+          python -B -m unittest discover -s agent -v
+          python -B -m unittest discover -s relay -v
+      - name: Run Java Core & Desktop tests
+        run: ./gradlew --configure-on-demand :desktop:test --console=plain
+      - name: Build Android Debug APK and Lint
+        run: ./gradlew --configure-on-demand :android:assembleDebug :android:lintDebug --console=plain
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-debug-apk
+          path: android/build/outputs/apk/debug/*.apk
+          if-no-files-found: ignore
+
+  windows:
+    name: Windows Client Build & Integration Checks
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - name: Build Desktop JAR
+        run: .\gradlew.bat --configure-on-demand :desktop:jar --console=plain
+      - name: Build Windows Debug and run integration checks
+        shell: pwsh
+        run: |
+          dotnet build windows/AnyToss.csproj -c Debug -r win-x64 -p:NuGetAudit=false
+          $bin = (Resolve-Path 'windows/bin/Debug/net9.0-windows/win-x64').Path
+          $p = Start-Process -FilePath "$bin/AnyToss.exe" -WorkingDirectory $bin -ArgumentList '--check-integrations' -WindowStyle Hidden -Wait -PassThru
+          if (Test-Path "$bin/windows-check.txt") { Get-Content "$bin/windows-check.txt" }
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+      - name: Publish portable Windows x64 package
+        shell: pwsh
+        run: .\windows\package.ps1 -LocalTest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable-zip
+          path: dist/local/*/AnyToss-*-Windows-x64.zip

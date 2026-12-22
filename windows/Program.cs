@@ -17,12 +17,18 @@ internal static class Program {
             PortableUpdate.Apply(pid);
             return;
         }
-        using var mutex = new Mutex(true, @"Local\AnyToss-Window" + (TossWindow.Checking ? "-check" : ""), out bool owner);
+#if DEBUG
+        if(args is ["--check-integrations"]){IntegrationChecks.Run().GetAwaiter().GetResult();return;}
+#endif
+        var profile=TossWindow.Checking?"-check":args is ["--isolated"]?"-test":"";
+        var pipeName="AnyToss-"+Process.GetCurrentProcess().SessionId+profile;
+        using var mutex = new Mutex(true, @"Local\AnyToss-Window"+profile, out bool owner);
         if (!owner) {
-            MessageBox.Show("随传已在运行，请从系统托盘打开。","AnyToss");
+            if(args is not ["--tray"] && !LocalLaunch.Forward(pipeName,args).GetAwaiter().GetResult())
+                MessageBox.Show("随传已在运行，请从系统托盘打开。","AnyToss");
             return;
         }
-        Application.Run(new TossWindow());
+        Application.Run(new TossWindow(pipeName,args));
     }
 }
 
@@ -39,7 +45,8 @@ sealed partial class TossWindow : Form {
     const string Origin = "https://anytoss.invalid/";
     static readonly string Root = AppContext.BaseDirectory;
     readonly string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AnyToss");
-    readonly string inbox = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AnyToss", "Inbox");
+    static readonly string DefaultInbox = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AnyToss", "Inbox");
+    readonly string inbox;
     readonly WebView2 view = new() { Dock=DockStyle.Fill };
     readonly NotifyIcon tray = new();
     readonly Process engine = new();
@@ -47,14 +54,16 @@ sealed partial class TossWindow : Form {
     string? selectedFolder;
     bool running, closing, started, installing;
 
-    public TossWindow() {
+    public TossWindow(string pipeName,string[] args) {
+        isolated=args is ["--isolated"]||Checking;
         if(Checking) {
             data = Path.Combine(Path.GetTempPath(), "anytoss-check-" + Guid.NewGuid().ToString("N"));
-            inbox = Path.Combine(data, "Inbox");
             ShowInTaskbar = false;
             Opacity = 0;
-        }
-        Text = "AnyToss · 随传";
+        }else if(isolated)data+="-Test";
+        prefs=DesktopPrefs.Load(data);
+        inbox=prefs.Inbox??(isolated?Path.Combine(data,"Inbox"):DefaultInbox);
+        Text = "AnyToss · 随传"+(isolated&&!Checking?" · 隔离测试":"");
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(410,540);
         ClientSize = new Size(996,750);
@@ -64,7 +73,9 @@ sealed partial class TossWindow : Form {
         tray.Text = Text;
         tray.ContextMenuStrip = new ContextMenuStrip();
         tray.ContextMenuStrip.Items.Add("打开随传",null,(_,_)=>Restore());
-        tray.ContextMenuStrip.Items.Add("打开收件箱",null,(_,_)=>Inbox());
+        tray.ContextMenuStrip.Items.Add("打开收件箱",null,(_,_)=>{try{Inbox();}catch(Exception ex){MessageBox.Show(ex.Message,Text);}});
+        tray.ContextMenuStrip.Items.Add("Windows 设置",null,(_,_)=>{Restore();Settings();});
+        tray.ContextMenuStrip.Items.Add("Android 设备",null,(_,_)=>{Restore();Devices();});
         tray.ContextMenuStrip.Items.Add("退出",null,(_,_)=>Close());
         tray.DoubleClick += (_,_)=>Restore();
         tray.BalloonTipClicked += (_,_)=>Restore();
@@ -72,6 +83,9 @@ sealed partial class TossWindow : Form {
         Resize += (_,_)=> { if(WindowState==FormWindowState.Minimized) Hide(); };
         Shown += async (_,_)=>{
             try {
+                if(args is ["--tray"])Hide();
+                if(args is ["--send", ..])Launch(args);
+                if(!Checking) _=LocalLaunch.Listen(pipeName,a=>Post(()=>Launch(a)),shutdown.Token);
                 await Init();
 #if DEBUG
                 if(Checking) await CheckUi();
@@ -156,13 +170,19 @@ sealed partial class TossWindow : Form {
                 if(kind=="init"){
                     Emit(new{kind="adapters",hints=AdapterHints()});
                 }
-                if(kind=="result"&&parsed.RootElement.GetProperty("state").GetString()=="DELIVERED"){
+                if(kind=="result"&&sendingFiles&&parsed.RootElement.GetProperty("state").GetString()=="DELIVERED" &&
+                    !(parsed.RootElement.TryGetProperty("textOnly",out var textOnly)&&textOnly.ValueKind==JsonValueKind.True)){
                     if(selectedFolder!=null)selectedFolder=null;
                     else if(selected.Length>0)selected=selected[1..];
                 }
-                if(kind=="idle")running=false;
-                if(kind=="offer"&&!Visible)tray.ShowBalloonTip(4000,"AnyToss","收到文件请求，请打开随传确认。",ToolTipIcon.Info);
+                if(kind=="idle")running=sendingFiles=false;
+                if((kind is "offer" or "pairOffer" or "collabOffer")&&!Visible)tray.ShowBalloonTip(4000,"AnyToss","收到请求，请打开随传确认。",ToolTipIcon.Info);
                 core.PostWebMessageAsJson(line);
+                if(kind=="init"){
+                    ready=true;
+                    Emit(new{kind="inboxPath",path=inbox});
+                    if(pending!=null){Launch(pending);pending=null;}
+                }
             });
         };
         engine.Exited+=(_,_)=>Post(()=>{
@@ -176,6 +196,7 @@ sealed partial class TossWindow : Form {
         engine.BeginOutputReadLine();
         engine.BeginErrorReadLine();
         Write(new{data,inbox,password=Password(),name=Environment.MachineName});
+        Write(new{cmd="shareDirectory",path=prefs.Shared??""});
         core.Navigate(Origin+"index.html");
     }
 
@@ -205,7 +226,18 @@ sealed partial class TossWindow : Form {
             if(Checking&&cmd=="updateCheck")return;
 #endif
             switch(cmd){
+                case "windowsSettings":Post(Settings);break;
+                case "androidDevices":Post(Devices);break;
+                case "clipboardRead":
+                    string clip=Clipboard.GetText();
+                    if(clip.Length>65536)throw new IOException("剪贴板文字超过 65536 个字符");
+                    Emit(new{kind="clipboard",text=clip});break;
+                case "clipboardWrite":
+                    string copy=m.GetProperty("text").GetString()??"";
+                    if(copy.Length is 0 or >65536)throw new IOException("请复制 1 至 65536 个字符");
+                    Clipboard.SetText(copy);Emit(new{kind="notice",text="已复制到剪贴板"});break;
                 case "updateStatus":case "updateDownload":case "updateCheck":case "updateInstall":
+                    if(isolated&&cmd=="updateInstall"){Emit(new{kind="notice",text="隔离测试版不应用更新"});return;}
                     if(cmd=="updateInstall"&&(running||selected.Length!=0||selectedFolder!=null)){
                         Emit(new{kind="notice",text="请先完成传输或移除待发文件"});return;
                     }
@@ -239,22 +271,34 @@ sealed partial class TossWindow : Form {
                 case "clear":Choose([]);break;
                 case "inbox":Inbox();break;
                 case "appearance":break;
+                case "pair":
                 case "send":
+                case "sendText":
+                case "sendMany":
+                case "collab":
+                case "relaySend":
+                case "relayReceive":
                     if(running)return;
+                    Write(TransferRequest(cmd,m));
                     running=true;
-                    Write(new{cmd,host=m.GetProperty("host").GetString(),pin=m.GetProperty("pin").GetString(),files=selected,folder=selectedFolder});
+                    sendingFiles=cmd is "send" or "relaySend";
                     break;
+                case "pairPermission":case "unpair":
+                    Write(new{cmd,pin=m.GetProperty("pin").GetString(),enabled=m.TryGetProperty("enabled",out var enable)&&enable.ValueKind==JsonValueKind.True});
+                    break;
+                case "clearParts":Write(new{cmd});break;
                 case "receive":
                     if(running)return;
+                    Write(new{cmd,host=m.GetProperty("host").GetString(),advertise=m.GetProperty("advertise").GetBoolean(),
+                        continuous=m.TryGetProperty("continuous",out var more)&&more.ValueKind==JsonValueKind.True});
                     running=true;
-                    Write(new{cmd,host=m.GetProperty("host").GetString(),advertise=m.GetProperty("advertise").GetBoolean()});
                     break;
                 case "answer":Write(new{cmd,id=m.GetProperty("id").GetString(),accept=m.GetProperty("accept").GetBoolean()});break;
                 case "init":case "scan":case "stopScan":case "cancel":Write(new{cmd});break;
             }
         }catch(Exception ex){
             Emit(new{kind="notice",text="操作失败 · "+ex.Message});
-            if(engine.HasExited)Emit(new{kind="idle"});
+            if(!running||engine.HasExited)Emit(new{kind="idle"});
         }
     }
 
@@ -279,6 +323,8 @@ sealed partial class TossWindow : Form {
             e.Cancel=true;return;
         }
         closing=true;
+        shutdown.Cancel();
+        android.Close();
         tray.Visible=false;tray.Dispose();
         if(started&&!engine.HasExited){
             engine.StandardInput.Close();
