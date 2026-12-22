@@ -1,13 +1,10 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - 'v*.*.*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.4.0)'
+        description: 'Release tag (e.g. v0.4.7)'
         required: true
 
 permissions:
@@ -45,6 +42,7 @@ jobs:
         with:
           name: release-android
           path: out/*
+          retention-days: 3
 
   build-windows:
     name: Build Windows Portable & GUI Installer
@@ -73,6 +71,7 @@ jobs:
             dist/AnyToss-*-Windows-x64.zip
             dist/AnyToss-*-Setup.exe
             dist/install.ps1
+          retention-days: 3
 
   publish:
     name: Publish Draft GitHub Release
