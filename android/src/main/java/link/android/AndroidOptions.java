@@ -43,12 +43,19 @@ final class AndroidOptions {
 
     private void refreshShare(){
         Uri root=directory(SHARE);
-        client.share(root==null?null:tree.apply(root));
+        if(root!=null){
+            client.share(tree.apply(root));
+            client.shareWritable(null);
+        }else{
+            try{Files.createDirectories(inbox);}catch(IOException ignored){}
+            client.share(FolderArchive.local(inbox));
+            client.shareWritable(inbox);
+        }
     }
 
     private String display(int purpose){
         Uri root=directory(purpose);
-        if(root==null)return "未开启";
+        if(root==null)return purpose==SHARE?"默认收件箱":"未开启";
         String path=DocumentsContract.getTreeDocumentId(root);
         return path.substring(path.lastIndexOf('/')+1);
     }

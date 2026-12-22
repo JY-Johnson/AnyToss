@@ -238,7 +238,7 @@ sealed partial class TossWindow {
             ButtonAt(form,"重置",470,y+25,88,()=>{path.Text=empty;set(null);});
         }
         PathField(18,"接收目录 · 下次启动生效，已接收文件保留在原处",receive,fallback,null,x=>receive=x);
-        PathField(88,"只读共享目录 · 选择专用目录，重置后停止共享",share,"未共享",null,x=>share=x);
+        PathField(88,"远程共享目录 · 留空默认共享随传收件箱（对方访问需你确认或开启免确认授权）",share,"默认（随传收件箱）",null,x=>share=x);
         PathField(158,"ADB · 仅在主动使用 Android 工具时运行",adb,"自动查找 adb.exe","adb.exe",x=>adb=x);
         PathField(228,"投屏工具 · 请使用可信的 scrcpy 安装包",scrcpy,"自动查找 scrcpy.exe","scrcpy.exe",x=>scrcpy=x);
         var auto=new CheckBox{Text="登录 Windows 后启动到托盘",AutoSize=true,Left=20,Top=307,Enabled=!isolated,Checked=!isolated&&ShellSetup.Auto};
@@ -255,7 +255,7 @@ sealed partial class TossWindow {
             var next=new DesktopPrefs(receive,share,adb,scrcpy);
             if(!isolated)ShellSetup.Apply(auto.Checked,menu.Checked);
             next.Save(data);
-            if(share!=prefs.Shared)Write(new{cmd="shareDirectory",path=share??""});
+            if(share!=prefs.Shared)Write(new{cmd="shareDirectory",path=string.IsNullOrWhiteSpace(share)?inbox:share});
             prefs=next;
             form.Close();
             Emit(new{kind="notice",text=(receive??fallback)==inbox?"Windows 设置已保存":"接收目录将在重启随传后生效"});

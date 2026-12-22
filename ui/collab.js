@@ -3,7 +3,7 @@ function readPref(key,fallback){
  try{return JSON.parse(localStorage.getItem(key)??'null')??fallback}catch{return fallback}
 }
 let usbTarget=null,inboxPath='',draftText='',receivedText=''
-let groupPins=[],groupStates={},sharedList=[],sharedEntries=[],sharedPath='',sharedPin='',sharedTarget=null
+let groupPins=[],groupStates={},sharedList=[],sharedEntries=[],sharedPath='',sharedPin='',sharedTarget=null,sharedLoaded=false,sharedError='',collabReturnModal=''
 let relayHost=readPref('relayHost',''),relayRoom='',relayPeer='',relayP2p=readPref('relayP2p',true),relayStun=readPref('relayStun','')
 let deviceGroups=readPref('deviceGroups',{}),groupFilter=''
 let liveInfo=null,peerStatuses={},liveNotifications=[],remoteText='',newFolderName=''
@@ -155,31 +155,34 @@ function collaborationDialog(back){
  }
  if(modal==='shareBrowse'){
   const peer=sharedTarget||pairs.find(p=>p.fingerprint===selected?.fingerprint)||pairs[0]
-  if(!peer)return ['远程文件浏览','<p>请先完成双向配对，再浏览对方已授权的共享目录。</p>',mainBtn('close','完成')]
+  if(!peer)return ['远程文件浏览','<p>请先完成双向配对，再浏览对方已授权的共享目录</p>',mainBtn('close','完成')]
   sharedTarget=peer
   const items=sharedEntries.length?sharedEntries:sharedList.map(name=>({name,dir:false,size:-1}))
   const rows=items.length?items.map((item,i)=>item.dir
    ?line('folder',item.name,'进入子目录','browseDir:'+i)
    :line('doc',item.name,(item.size>=0?size(item.size)+' · ':'')+'点击下载到本机收件箱','collabGet:'+i)).join('')
-   :blank('folder','点击「浏览目录」向对方请求查看共享目录（支持多级子目录）')
+   :blank('folder',sharedLoaded?'当前目录为空（可上传文件或新建文件夹）':'点击「浏览目录」向对方请求查看共享目录（默认共享随传收件箱）')
   const crumb='/'+sharedPath
+  const errBox=sharedError?'<div class="panel" style="border-color:var(--pending);margin:8px 0"><p class="warn" style="margin:0">'+esc(sharedError)+'</p></div>':''
   return ['远程文件 · '+endpoint(peer),
-   '<p>当前路径：<code>'+esc(crumb)+'</code></p>'+
+   '<p>当前路径：<code>'+esc(crumb)+'</code>'+(sharedLoaded?' · 共 '+items.length+' 项':'')+'</p>'+errBox+
    '<div class="actions tools">'+
    (sharedPath?secondary('browseUp','返回上级','right',working):'')+
-   secondary('collabBrowse','浏览目录','scan',working)+
+   mainBtn('collabBrowse',sharedLoaded?'刷新目录':'浏览目录','scan',working)+
    secondary('collabSync','同步顶层','down',working)+
    (files.length&&!folderChosen?secondary('collabPut','上传已选文件','send',working):'')+
    '</div>'+
-   '<div class="spread" style="gap:8px;margin-bottom:8px"><input id="newFolderName" maxlength="48" placeholder="新文件夹名称（需对方开启写入）" value="'+esc(newFolderName)+'">'+
+   '<div class="spread" style="gap:8px;margin-bottom:8px"><input id="newFolderName" maxlength="48" placeholder="新文件夹名称" value="'+esc(newFolderName)+'">'+
    secondary('collabMkdir','新建文件夹','plus',working)+'</div>'+
    '<div class="panel">'+rows+'</div>',
    mainBtn('close','完成')]
  }
  if(modal==='remotePad'){
-  if(!liveInfo)return ['手机遥控电脑','<p>请先在首页选择已配对的电脑并点击「实时协同」，再使用触控板和键盘遥控。</p>',mainBtn('close','完成')]
+  if(!liveInfo)return ['手机遥控电脑','<p>请先在首页选择已配对的电脑并点击「双端实时互联」，再使用触控板和键盘遥控</p>',mainBtn('close','完成')]
+  const rcAllowed=liveInfo.remoteCapabilities?.remoteControl
+  const rcWarn=rcAllowed===false?'<div class="panel" style="border-color:var(--pending);margin:8px 0"><p class="warn" style="margin:0">对方尚未开启遥控权限 · 请在电脑端「授权 → 本机」打开「允许该设备遥控本机」开关</p></div>':''
   return ['遥控 '+esc(liveInfo.peer),
-   '<p class="small">在下方触控区滑动移动指针，轻点左键；可发送文字、方向键、媒体与锁屏指令。</p>'+
+   rcWarn+'<p class="small">在下方触控区滑动移动指针，轻点左键；可发送文字、方向键、媒体与锁屏指令</p>'+
    '<div id="touchpad" class="touchpad" role="application" aria-label="远程触控板">在此区域拖动控制鼠标 · 轻点左键</div>'+
    '<div class="actions tools">'+
    secondary('rc:click','左键')+secondary('rc:rclick','右键')+secondary('rc:dclick','双击')+
@@ -341,7 +344,8 @@ function collaborationAction(id,n,param=''){
  if(id==='shareBrowse'){
   if(working)return notify('请先完成当前任务'),true
   sharedTarget=pairs.find(p=>p.fingerprint===selected?.fingerprint)||pairs[0]||null
-  if(sharedPin!==sharedTarget?.fingerprint){sharedList=[];sharedEntries=[];sharedPath=''}
+  if(sharedPin!==sharedTarget?.fingerprint){sharedList=[];sharedEntries=[];sharedPath='';sharedLoaded=false}
+  sharedError=''
   modal='shareBrowse';draw();return true
  }
  if(id==='browseDir'){
@@ -374,8 +378,9 @@ function collaborationAction(id,n,param=''){
   }else if(action==='put'){
    if(!files.length||folderChosen)return notify('请先在首页选择普通文件'),true
   }
-  stopDiscovery();modal='';working=true;page=0;lastSource='';groupStates={}
-  task={received:action==='get'||action==='sync',direct:false,text:'正在执行远程文件操作…',name:fileEntry,count:1,index:1,delivered:0,peer:sharedTarget.label}
+  stopDiscovery();modal='';working=true;page=0;lastSource='';groupStates={};sharedError=''
+  collabReturnModal='shareBrowse'
+  task={received:action==='get'||action==='sync',direct:false,text:'正在请求对方共享目录…',name:fileEntry,count:1,index:1,delivered:0,peer:sharedTarget.label}
   draw(true)
   send('collab',{host:sharedTarget.host,pin:sharedTarget.fingerprint,action,entry:fileEntry,background})
   return true
@@ -452,19 +457,28 @@ function collaborationEvent(m){
    receivedText=m.text||''
    return true
   case 'sharedFiles':
-   sharedList=m.names||[];sharedEntries=[];sharedPath='';sharedPin=m.pin||''
+   sharedList=m.names||[];sharedEntries=[];sharedPath='';sharedPin=m.pin||'';sharedLoaded=true;sharedError='';collabReturnModal=''
    sharedTarget=pairs.find(p=>p.fingerprint===sharedPin)||sharedTarget
    modal='shareBrowse'
    return true
   case 'sharedBrowse':
-   sharedEntries=m.entries||[];sharedPath=m.path||'';sharedPin=m.pin||''
+   sharedEntries=m.entries||[];sharedPath=m.path||'';sharedPin=m.pin||'';sharedLoaded=true;sharedError='';collabReturnModal=''
    sharedTarget=pairs.find(p=>p.fingerprint===sharedPin)||sharedTarget
    modal='shareBrowse'
    return true
   case 'liveConnected':
-   liveInfo={pin:m.pin,peer:m.peer,capabilities:m.capabilities||{}}
+   liveInfo={pin:m.pin,peer:m.peer,capabilities:m.capabilities||{},remoteCapabilities:null}
    if(!working&&task&&String(task.text||'').includes('实时协同'))task=null
    notify('已连接实时互联 · '+m.peer)
+   return true
+  case 'livePeerCaps':
+   if(liveInfo&&liveInfo.pin===m.pin)liveInfo.remoteCapabilities=m.capabilities||{}
+   return true
+  case 'liveDenied':
+   if(liveInfo&&liveInfo.pin===m.pin&&m.capability){
+    liveInfo.remoteCapabilities={...(liveInfo.remoteCapabilities||{}),[m.capability]:false}
+   }
+   notify(m.message||'对方尚未开启该功能授权')
    return true
   case 'liveDisconnected':
    liveInfo=null
