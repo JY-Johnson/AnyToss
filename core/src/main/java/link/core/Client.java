@@ -45,6 +45,7 @@ public final class Client implements Closeable {
     private volatile Lan liveLan;
     private volatile String livePeerPin;
     private volatile long lastDeniedAt;
+    private final ConcurrentHashMap<String,Long> capOfferCooldown=new ConcurrentHashMap<>();
     private volatile FolderSync folderSync;
     private volatile String lastClipboardHash="";
     private volatile Nearby.Presence udpPresence;
@@ -448,6 +449,26 @@ public final class Client implements Closeable {
         return caps;
     }
 
+    private static String capLabel(String cap){
+        return switch(cap){
+            case "remoteControl" -> "远程遥控本机键鼠/媒体/锁屏";
+            case "phoneControl" -> "免调试控机与 Agent 自动化";
+            case "clipboard" -> "自动同步剪贴板";
+            case "notifications" -> "实时同步手机通知与回复";
+            case "remoteFiles" -> "免确认浏览并读写共享目录";
+            default -> cap;
+        };
+    }
+
+    private void offerCapability(String pin,String peerName,String cap,long cooldownMs){
+        if(!Pairings.CAPABILITIES.contains(cap))return;
+        long now=System.currentTimeMillis();
+        Long prev=capOfferCooldown.get(cap);
+        if(prev!=null&&now-prev<cooldownMs)return;
+        capOfferCooldown.put(cap,now);
+        event("liveCapOffer","pin",pin,"peer",peerName,"capability",cap,"label",capLabel(cap));
+    }
+
     private void handleLiveIncoming(String pin,String peerName,JsonObject msg){
         String type=msg.has("type")?msg.get("type").getAsString():"";
         switch(type){
@@ -455,6 +476,29 @@ public final class Client implements Closeable {
             case "caps" -> {
                 if(msg.has("capabilities")&&msg.get("capabilities").isJsonObject())
                     event("livePeerCaps","pin",pin,"peer",peerName,"capabilities",msg.getAsJsonObject("capabilities"));
+            }
+            case "capRequest" -> {
+                String cap=msg.has("capability")?msg.get("capability").getAsString():"";
+                if(!Pairings.CAPABILITIES.contains(cap))return;
+                if(pairs.allowed(pin,cap)){
+                    sendLiveCaps(pin);
+                    JsonObject ok=new JsonObject();
+                    ok.addProperty("type","capApproved");
+                    ok.addProperty("capability",cap);
+                    ok.addProperty("label",capLabel(cap));
+                    sendLive(ok);
+                    return;
+                }
+                offerCapability(pin,peerName,cap,1200);
+            }
+            case "capApproved" -> {
+                String cap=msg.has("capability")?msg.get("capability").getAsString():"";
+                String lbl=msg.has("label")?msg.get("label").getAsString():capLabel(cap);
+                event("liveCapApproved","pin",pin,"peer",peerName,"capability",cap,"label",lbl);
+            }
+            case "openGuide" -> {
+                String focus=msg.has("focus")?msg.get("focus").getAsString():"";
+                event("liveOpenGuide","pin",pin,"peer",peerName,"focus",focus);
             }
             case "denied" -> {
                 String cap=msg.has("capability")?msg.get("capability").getAsString():"";
@@ -486,10 +530,10 @@ public final class Client implements Closeable {
                         JsonObject deny=new JsonObject();
                         deny.addProperty("type","denied");
                         deny.addProperty("capability","remoteControl");
-                        deny.addProperty("message","对方尚未允许本机遥控，请在对方「授权 → "+label+"」打开遥控开关");
+                        deny.addProperty("message","已向对方发送遥控权限请求，请在对端点击「允许」");
                         sendLive(deny);
-                        event("notice","text",peerName+" 正在请求遥控本机，请前往「授权 → "+peerName+"」开启遥控权限");
                     }
+                    offerCapability(pin,peerName,"remoteControl",10000);
                     return;
                 }
                 event("liveControl","pin",pin,"peer",peerName,"data",msg);
@@ -503,13 +547,10 @@ public final class Client implements Closeable {
                     res.addProperty("id",reqId);
                     res.addProperty("action",act);
                     res.addProperty("ok",false);
-                    res.addProperty("error","对方尚未允许控机与自动化，请在对方「授权 → "+label+"」打开控机开关");
+                    res.addProperty("code","CAP_DENIED");
+                    res.addProperty("error","手机尚未允许控机与自动化，已向手机弹出授权请求，请在手机上点「允许」");
                     sendLive(res);
-                    long now=System.currentTimeMillis();
-                    if(now-lastDeniedAt>3000){
-                        lastDeniedAt=now;
-                        event("notice","text",peerName+" 正在请求远程控机/自动化，请前往「授权 → "+peerName+"」开启控机权限");
-                    }
+                    offerCapability(pin,peerName,"phoneControl",10000);
                     return;
                 }
                 event("livePhoneCmd","pin",pin,"peer",peerName,"data",msg);
@@ -750,6 +791,40 @@ public final class Client implements Closeable {
             });
             case "liveSend" -> {
                 if(m.has("data")&&m.get("data").isJsonObject())sendLive(m.getAsJsonObject("data"));
+            }
+            case "answerCap" -> {
+                synchronized(this){
+                    try{
+                        String pin=m.get("pin").getAsString();
+                        String cap=m.get("capability").getAsString();
+                        boolean allow=m.get("allow").getAsBoolean();
+                        if(!Pairings.CAPABILITIES.contains(cap))throw new IOException("不支持的权限项");
+                        String peer=pairs.name(pin);
+                        capOfferCooldown.remove(cap);
+                        if(allow){
+                            pairs.setPermission(pin,cap,true);
+                            event("pairs","list",pairs.list());
+                            if(activeLive!=null&&pin.equals(livePeerPin)){
+                                sendLiveCaps(pin);
+                                JsonObject ok=new JsonObject();
+                                ok.addProperty("type","capApproved");
+                                ok.addProperty("capability",cap);
+                                ok.addProperty("label",capLabel(cap));
+                                sendLive(ok);
+                            }
+                            event("notice","text","已允许 "+peer+" 使用「"+capLabel(cap)+"」");
+                        }else{
+                            if(activeLive!=null&&pin.equals(livePeerPin)){
+                                JsonObject deny=new JsonObject();
+                                deny.addProperty("type","denied");
+                                deny.addProperty("capability",cap);
+                                deny.addProperty("message","对方拒绝了「"+capLabel(cap)+"」权限请求");
+                                sendLive(deny);
+                            }
+                            event("notice","text","已拒绝 "+peer+" 的「"+capLabel(cap)+"」请求");
+                        }
+                    }catch(IOException e){event("notice","text","授权操作失败 · "+e.getMessage());}
+                }
             }
             case "collab" -> start(session->{
                 String host=m.get("host").getAsString(),pin=m.get("pin").getAsString();

@@ -2,10 +2,11 @@ package link.android;
 
 import android.app.*;
 import android.content.*;
+import android.content.pm.PackageManager;
 import android.os.Bundle;
-import android.provider.Settings;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.lang.ref.WeakReference;
 import java.util.*;
@@ -24,6 +25,11 @@ public final class NotificationShare extends NotificationListenerService {
     private static final Pattern SENSITIVE=Pattern.compile(
             "验证码|校验码|动态码|安全码|密码|口令|登录|一次性|\\botp\\b|passcode|password|verification|sign.in|login|\\d{4,}",
             Pattern.CASE_INSENSITIVE);
+
+    static boolean isConnected(){return connected.get()!=null;}
+    static int allowedCount(SharedPreferences prefs){
+        return prefs==null?0:prefs.getStringSet(ALLOWED,Collections.emptySet()).size();
+    }
 
     static void setLiveForwarder(Consumer<JsonObject> sink,SharedPreferences prefs){
         liveSink=sink;
@@ -105,22 +111,12 @@ public final class NotificationShare extends NotificationListenerService {
         return false;
     }
 
-    private static void systemSettings(Activity host,Client client){
-        try{host.startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));}
-        catch(RuntimeException e){client.event("notice","text","请在系统设置中管理「通知使用权」");}
-    }
-
-    private static StatusBarNotification[] active(Activity host,Client client){
+    private static StatusBarNotification[] activeSilent(Activity host){
         if(host.getSystemService(KeyguardManager.class).isDeviceLocked())return null;
         NotificationShare service=connected.get();
         if(service!=null)try{
-            StatusBarNotification[] result=service.getActiveNotifications();
-            if(result!=null)return result;
-        }catch(RuntimeException ignored){/* The system may have disconnected the listener. */}
-        new AlertDialog.Builder(host).setTitle("通知使用权")
-                .setMessage("系统授权允许随传访问全部通知。随传仅对白名单应用提供通知分享与协同，过滤验证码与密码，并可随时撤销权限。")
-                .setPositiveButton("打开设置",(d,i)->systemSettings(host,client))
-                .setNegativeButton("取消",null).show();
+            return service.getActiveNotifications();
+        }catch(RuntimeException ignored){}
         return null;
     }
 
@@ -132,58 +128,66 @@ public final class NotificationShare extends NotificationListenerService {
                 &&(n.flags&Notification.FLAG_GROUP_SUMMARY)==0&&!entry.isOngoing();
     }
 
-    private static boolean eligible(Activity host,StatusBarNotification entry){
-        return eligibleContext(host,entry);
+    private static String appLabel(PackageManager pm,String pkg){
+        try{
+            CharSequence l=pm.getApplicationLabel(pm.getApplicationInfo(pkg,0));
+            if(l!=null&&l.length()>0)return l.toString();
+        }catch(Exception ignored){}
+        return pkg;
     }
 
-    static void settings(Activity host,Client client,SharedPreferences prefs){
-        Set<String> allowed=prefs.getStringSet(ALLOWED,Collections.emptySet());
+    static void publishApps(Activity host,Client client,SharedPreferences prefs){
+        Set<String> allowed=new HashSet<>(prefs.getStringSet(ALLOWED,Collections.emptySet()));
         Set<String> packages=new TreeSet<>(allowed);
-        StatusBarNotification[] notifications=active(host,client);
-        if(notifications==null)return;
-        for(StatusBarNotification entry:notifications)if(eligible(host,entry))packages.add(entry.getPackageName());
-        String[] apps=packages.toArray(new String[0]);
-        boolean[] checked=new boolean[apps.length];
-        for(int i=0;i<apps.length;i++)checked[i]=allowed.contains(apps[i]);
-        AlertDialog.Builder dialog=new AlertDialog.Builder(host).setTitle("允许协同/分享通知的应用")
-                .setNeutralButton("系统权限",(d,i)->systemSettings(host,client))
-                .setNegativeButton("取消",null);
-        if(apps.length==0)dialog.setMessage("请在目标应用收到普通通知后，再来选择。");
-        else dialog.setMultiChoiceItems(apps,checked,(d,i,on)->checked[i]=on)
-                .setPositiveButton("保存",(d,i)->{
-                    Set<String> selected=new HashSet<>();
-                    for(int k=0;k<apps.length;k++)if(checked[k])selected.add(apps[k]);
-                    prefs.edit().putStringSet(ALLOWED,selected).apply();
-                    client.event("notice","text","已允许 "+selected.size()+" 个应用参与通知分享与实时同步");
-                });
-        dialog.show();
+        StatusBarNotification[] notifications=activeSilent(host);
+        boolean ok=notifications!=null;
+        if(notifications!=null){
+            for(StatusBarNotification entry:notifications)
+                if(eligibleContext(host,entry))packages.add(entry.getPackageName());
+        }
+        PackageManager pm=host.getPackageManager();
+        JsonArray apps=new JsonArray();
+        for(String pkg:packages){
+            JsonObject o=new JsonObject();
+            o.addProperty("pkg",pkg);
+            o.addProperty("label",appLabel(pm,pkg));
+            o.addProperty("allowed",allowed.contains(pkg));
+            apps.add(o);
+        }
+        client.event("androidNotifApps","connected",ok,"apps",apps);
     }
 
-    static void choose(Activity host,Client client,SharedPreferences prefs){
+    static void saveApps(Client client,SharedPreferences prefs,Set<String> selected){
+        Set<String> clean=new HashSet<>();
+        for(String s:selected)if(s!=null&&!s.isEmpty()&&s.length()<=256)clean.add(s);
+        prefs.edit().putStringSet(ALLOWED,clean).apply();
+        client.event("notice","text","已允许 "+clean.size()+" 个应用参与通知分享与实时同步");
+    }
+
+    static void publishMessages(Activity host,Client client,SharedPreferences prefs){
         Set<String> allowed=prefs.getStringSet(ALLOWED,Collections.emptySet());
-        if(allowed.isEmpty()){settings(host,client,prefs);return;}
-        StatusBarNotification[] notifications=active(host,client);
-        if(notifications==null)return;
-        List<String> choices=new ArrayList<>();
-        for(StatusBarNotification entry:notifications){
-            if(!eligible(host,entry)||!allowed.contains(entry.getPackageName()))continue;
-            Notification n=entry.getNotification();
-            if(n.visibility==Notification.VISIBILITY_PRIVATE)n=n.publicVersion;
-            if(n==null||n.visibility==Notification.VISIBILITY_SECRET||n.extras==null)continue;
-            CharSequence title=n.extras.getCharSequence(Notification.EXTRA_TITLE,"");
-            CharSequence text=n.extras.getCharSequence(Notification.EXTRA_TEXT,"");
-            String content=(title+"\n"+text).trim();
-            if(content.isEmpty()||content.length()>2048||SENSITIVE.matcher(content).find())continue;
-            choices.add(entry.getPackageName()+"\n"+content);
-            if(choices.size()>=50)break;
+        StatusBarNotification[] notifications=activeSilent(host);
+        boolean ok=notifications!=null;
+        PackageManager pm=host.getPackageManager();
+        JsonArray items=new JsonArray();
+        if(notifications!=null&&!allowed.isEmpty()){
+            for(StatusBarNotification entry:notifications){
+                if(!eligibleContext(host,entry)||!allowed.contains(entry.getPackageName()))continue;
+                Notification n=entry.getNotification();
+                if(n.visibility==Notification.VISIBILITY_PRIVATE)n=n.publicVersion;
+                if(n==null||n.visibility==Notification.VISIBILITY_SECRET||n.extras==null)continue;
+                CharSequence title=n.extras.getCharSequence(Notification.EXTRA_TITLE,"");
+                CharSequence text=n.extras.getCharSequence(Notification.EXTRA_TEXT,"");
+                String content=(title+"\n"+text).trim();
+                if(content.isEmpty()||content.length()>2048||SENSITIVE.matcher(content).find())continue;
+                JsonObject o=new JsonObject();
+                o.addProperty("app",entry.getPackageName());
+                o.addProperty("label",appLabel(pm,entry.getPackageName()));
+                o.addProperty("content",content);
+                items.add(o);
+                if(items.size()>=50)break;
+            }
         }
-        if(choices.isEmpty()){
-            client.event("notice","text","已选应用没有可分享的公开通知，已过滤私密和疑似验证码内容");return;
-        }
-        new AlertDialog.Builder(host).setTitle("选择一条填入发送框")
-                .setItems(choices.toArray(new String[0]),(d,i)->{
-                    if(connected.get()!=null&&!host.getSystemService(KeyguardManager.class).isDeviceLocked())
-                        client.event("sharedText","text",choices.get(i));
-                }).setNegativeButton("取消",null).show();
+        client.event("androidNotifMessages","connected",ok,"allowedCount",allowed.size(),"items",items);
     }
 }

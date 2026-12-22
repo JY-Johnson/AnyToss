@@ -9,6 +9,8 @@ let deviceGroups=readPref('deviceGroups',{}),groupFilter=''
 let liveInfo=null,peerStatuses={},liveNotifications=[],remoteText='',newFolderName=''
 let phoneShot=null,phoneTree=null,phoneText='',phoneError='',phoneBusy=false,phoneAutoRefresh=null
 let replyDrafts={},autoSyncActive=false,firewallOk=null,presenceActive=false
+let capOffer=null,androidState=null,androidGuideFocus='',androidNotifApps=null,androidNotifAppDraft=[],androidNotifMsgs=null,androidInboxFiles=[]
+let winSettings=null,adbState={busy:false,status:'未连接传输通道',message:'',devices:[]},adbSelected=[],adbAudio=false,adbEndpoint='',adbCode=''
 
 function destination(peer){
  return {host:peer.host,pin:peer.fingerprint,...(peer.port?{port:peer.port}:{})}
@@ -49,10 +51,21 @@ function batteryBadge(pin){
  return '<span class="badge"><i class="dot"></i>'+esc(pct)+'</span>'
 }
 
+function androidPermSummary(){
+ if(!androidState)return '无障碍控机、通知同步、自动导出与共享目录'
+ const checks=[androidState.accessibility,androidState.postNotif,androidState.notifAccess,androidState.installPackages]
+ const done=checks.filter(Boolean).length
+ return '系统权限已开启 '+done+' / '+checks.length+' 项 · 含无障碍控机与通知'
+}
+
 function collaborationBar(){
  let html=''
  if(!mobile&&firewallOk===false){
   html+=line('warn','Windows 防火墙尚未放行随传端口','点击一键放行 43821 / 43822 端口，让手机自动发现并互联','fixFirewall')
+ }
+ if(mobile&&androidState&&(!androidState.accessibility||!androidState.postNotif)){
+  const missing=[!androidState.accessibility&&'无障碍控机',!androidState.postNotif&&'后台通知'].filter(Boolean).join('、')
+  html+=line('shield','权限指引 · 建议开启'+missing,'点此一键前往系统授权，开启后即可免调试互联控机','androidOptions')
  }
  html+='<div class="actions tools">'
  html+=secondary('compose','发文字 / 剪贴板','doc',working)
@@ -115,6 +128,144 @@ function groupEditor(){
 }
 
 function collaborationDialog(back){
+ if(modal==='capOffer'&&capOffer){
+  const explain={
+   remoteControl:'允许后，对方可通过加密实时通道操控本机鼠标、键盘、媒体播放与锁屏。',
+   phoneControl:'允许后，对方电脑与本地 Agent 可通过无障碍服务读取界面、截屏、点击滑动与输入中文，无需 USB 调试。',
+   clipboard:'允许后，双端实时互联期间复制的文本会自动同步到对方剪贴板。',
+   notifications:'允许后，手机白名单应用的公开通知会实时同步到对方并支持快捷回复（自动过滤验证码）。',
+   remoteFiles:'允许后，对方浏览和下载已共享目录时无需每次手动弹窗确认。'
+  }[capOffer.capability]||'允许后，对方可使用该项跨设备协同能力。'
+  return ['权限请求',
+   '<div class="panel"><div class="perm-head"><span class="perm-title">'+esc(capOffer.peer)+'</span><span class="pill warn">请求授权</span></div>'+
+   '<p style="margin:8px 0 4px;color:var(--fg);font-weight:600">开启「'+esc(capOffer.label)+'」</p>'+
+   '<p style="margin:4px 0 0">'+esc(explain)+'</p></div>'+
+   meta('仅对这台已配对设备生效，随时可在「授权 → '+capOffer.peer+'」关闭。'),
+   secondary('answerCap:deny','拒绝')+mainBtn('answerCap:allow','允许并记住','check')]
+ }
+ if(modal==='androidOptions'){
+  const s=androidState||{accessibility:false,postNotif:true,notifAccess:false,installPackages:true,exportDir:'未开启',exportCustom:false,shareDir:'默认收件箱',shareCustom:false,allowedNotifCount:0,sdk:33}
+  const pill=ok=>'<span class="pill '+(ok?'ok':'warn')+'">'+(ok?'已开启':'未开启')+'</span>'
+  const accFocus=androidGuideFocus==='accessibility'?' focus':''
+  const notifFocus=androidGuideFocus==='notifications'?' focus':''
+  const items='<div class="perm-list">'+
+   '<div class="perm-item'+accFocus+'"><div class="grow"><div class="perm-head"><span class="perm-title">无障碍控机与 Agent 自动化</span>'+pill(s.accessibility)+'</div>'+
+   meta(s.accessibility?'已就绪 · 电脑与 Agent 可免调试查看画面、点击滑动与输入中文':(s.sdk>=33?'开启后无需 USB/无线调试即可控机。Android 13+ 首次开启请先点「允许受限设置」→ 右上角 ⋮ → 允许受限设置。':'开启后无需 USB/无线调试即可通过加密通道控机与自动化。'))+
+   '</div><div class="actions">'+(s.sdk>=33&&!s.accessibility?secondary('androidOpenAppDetails','允许受限设置','shield'):'')+
+   (s.accessibility?secondary('androidOpenAccessibility','管理设置','adjust'):mainBtn('androidOpenAccessibility','前往开启','right'))+'</div></div>'+
+   '<div class="perm-item"><div class="grow"><div class="perm-head"><span class="perm-title">应用通知与后台保活</span>'+pill(s.postNotif)+'</div>'+
+   meta(s.postNotif?'已允许 · 后台传输、实时互联与权限请求均可及时提醒':'点右侧按钮直接弹出系统允许框，用于后台传输与新请求提醒。')+
+   '</div><div class="actions">'+(s.postNotif?secondary('androidState','刷新状态','history'):mainBtn('androidRequestPostNotif','一键授权','check'))+'</div></div>'+
+   '<div class="perm-item'+notifFocus+'"><div class="grow"><div class="perm-head"><span class="perm-title">通知使用权（同步通知到电脑）</span>'+pill(s.notifAccess)+'</div>'+
+   meta(s.notifAccess?'已允许 · 当前白名单 '+s.allowedNotifCount+' 个应用（自动过滤验证码与密码）':'开启后可将白名单应用的公开通知同步至电脑并快捷回复。')+
+   '</div><div class="actions">'+(s.notifAccess?secondary('androidNotifApps','白名单 ('+s.allowedNotifCount+')','shield')+secondary('androidNotifMessages','发通知文字','doc'):mainBtn('androidOpenNotifAccess','前往开启','right'))+'</div></div>'+
+   '<div class="perm-item"><div class="grow"><div class="perm-head"><span class="perm-title">允许安装软件更新</span>'+pill(s.installPackages)+'</div>'+
+   meta(s.installPackages?'已允许 · 下载新版安装包后可直接拉起系统安装器':'开启后可在应用内直接升级 GitHub 发布的随传新版。')+
+   '</div><div class="actions">'+(s.installPackages?secondary('androidOpenInstallPerm','查看','adjust'):mainBtn('androidOpenInstallPerm','前往开启','right'))+'</div></div>'+
+   '</div>'
+  const storage='<h3>存储与共享目录</h3>'+
+   '<div class="path-row"><div class="grow"><div class="perm-title">只读共享目录</div><div class="path-val">'+esc(s.shareDir)+' · 供已配对设备浏览下载</div></div>'+
+   '<div class="actions">'+secondary('androidPickDir:share','选择目录','folder')+(s.shareCustom?secondary('androidClearDir:share','恢复默认','close'):'')+'</div></div>'+
+   '<div class="path-row"><div class="grow"><div class="perm-title">收件自动导出</div><div class="path-val">'+esc(s.exportDir)+' · 收件成功后自动另存一份</div></div>'+
+   '<div class="actions">'+secondary('androidPickDir:export','选择目录','folder')+(s.exportCustom?secondary('androidClearDir:export','关闭','close'):'')+'</div></div>'
+  return ['权限指引与存储',
+   '<p>点对应按钮直接前往系统授权或一键请求；授权返回后状态会自动更新。</p>'+items+storage,
+   secondary('androidState','刷新状态','history')+mainBtn('close','完成'),true]
+ }
+ if(modal==='androidNotifApps'){
+  const data=androidNotifApps||{connected:false,apps:[]}
+  const body=!data.connected
+   ?'<div class="perm-callout"><p>尚未开启系统「通知使用权」。开启后返回即可勾选要同步到电脑的白名单应用。</p>'+mainBtn('androidOpenNotifAccess','前往开启','right')+'</div>'
+   :(data.apps.length
+     ?'<p>仅选中的应用会参与通知分享与实时同步，系统自动过滤验证码、密码及私密通知。</p><div class="panel">'+
+      data.apps.map(a=>'<label class="toggle switch-row"><span><strong>'+esc(a.label)+'</strong><br><span class="small">'+esc(a.pkg)+'</span></span><input type="checkbox" class="switch notifAppToggle" data-pkg="'+esc(a.pkg)+'" '+(androidNotifAppDraft.includes(a.pkg)?'checked':'')+'></label>').join('')+'</div>'
+     :blank('doc','请在目标应用收到一条普通通知后，再来此处勾选白名单'))
+  return ['通知同步白名单',body,
+   secondary('androidOptions','返回指引')+(data.connected?mainBtn('androidSaveNotifApps','保存白名单','check'):'')]
+ }
+ if(modal==='androidNotifMessages'){
+  const data=androidNotifMsgs||{connected:false,allowedCount:0,items:[]}
+  let body=''
+  if(!data.connected)body='<div class="perm-callout"><p>请先开启系统「通知使用权」，再读取可分享的公开通知。</p>'+mainBtn('androidOpenNotifAccess','前往开启','right')+'</div>'
+  else if(!data.allowedCount)body='<div class="perm-callout"><p>还没有配置通知白名单应用，请先选择允许读取的应用。</p>'+mainBtn('androidNotifApps','配置白名单','shield')+'</div>'
+  else if(!data.items.length)body=blank('doc','当前白名单应用没有可分享的公开通知（已过滤私密及疑似验证码内容）')
+  else body='<p>点击一条通知即可填入发送文字框。</p><div class="panel">'+data.items.map((it,i)=>line('doc',it.label,it.content.slice(0,80),'androidPickNotifMsg:'+i)).join('')+'</div>'
+  return ['选择通知发送',body,secondary('androidOptions','返回指引')+mainBtn('close','关闭')]
+ }
+ if(modal==='androidInbox'){
+  const rows=androidInboxFiles.length
+   ?androidInboxFiles.map((f,i)=>line('doc',f.name,size(f.size)+' · 点击导出到系统文件','androidExportFile:'+i)).join('')
+   :blank('inbox','收件箱为空')
+  return ['导出收件箱文件','<p>点击任意文件调用系统保存位置导出；收件箱原件会保留。</p><div class="panel">'+rows+'</div>',mainBtn('close','完成')]
+ }
+ if(modal==='androidInstallPerm'){
+  return ['允许安装随传更新',
+   '<div class="perm-callout"><p>系统尚未允许随传安装更新包。点击下方按钮前往开启「允许安装未知应用」，返回后再次点击「安装更新」即可。</p></div>',
+   secondary('close','取消')+mainBtn('androidOpenInstallPerm','去允许安装','right')]
+ }
+ if(modal==='windowsSettings'){
+  const s=winSettings||{inbox:'',defaultInbox:inboxPath||'用户目录\\AnyToss\\Inbox',shared:'',adb:'',scrcpy:'',auto:false,menu:false,firewallOk:!!firewallOk,isolated:false}
+  const pill=ok=>'<span class="pill '+(ok?'ok':'warn')+'">'+(ok?'已放行':'未放行')+'</span>'
+  const sysBlock='<div class="perm-list">'+
+   '<div class="perm-item"><div class="grow"><div class="perm-head"><span class="perm-title">Windows 局域网防火墙（43821 / 43822）</span>'+pill(s.firewallOk)+'</div>'+
+   meta(s.firewallOk?'已放行 · 同一 Wi-Fi 下的手机可自动发现并直连本机':'点击后弹出系统管理员确认框，点「是」即可放行局域网发现与互传端口。')+
+   '</div><div class="actions">'+(s.firewallOk?secondary('fixFirewall','重新校验','shield'):mainBtn('fixFirewall','一键放行','shield'))+'</div></div>'+
+   '<div class="panel" style="margin:0">'+
+   '<label class="toggle switch-row"><span>登录 Windows 后自动启动到托盘</span><input type="checkbox" class="switch" id="winAutoToggle" '+(s.auto?'checked ':'')+(s.isolated?'disabled':'')+'></label>'+
+   '<label class="toggle switch-row"><span>资源管理器右键「通过随传发送」</span><input type="checkbox" class="switch" id="winMenuToggle" '+(s.menu?'checked ':'')+(s.isolated?'disabled':'')+'></label>'+
+   meta(s.isolated?'隔离测试模式 · 不写入开机启动与右键菜单':'仅影响当前 Windows 用户；Windows 11 可在「显示更多选项」中找到右键菜单。')+'</div></div>'
+  const dirRow=(titleText,val,hint,field,canReset)=>
+   '<div class="path-row"><div class="grow"><div class="perm-title">'+titleText+'</div><div class="path-val">'+esc(val)+'</div>'+meta(hint)+'</div>'+
+   '<div class="actions">'+secondary('winPick:'+field,'选择…','folder')+(canReset?secondary('winReset:'+field,'重置','close'):'')+'</div></div>'
+  const dirs='<h3>目录与进阶工具</h3>'+
+   dirRow('接收目录',s.inbox||s.defaultInbox,'更改后下次启动生效，已接收文件保留在原处','inbox',!!s.inbox)+
+   dirRow('远程共享目录',s.shared||'默认（随传收件箱）','供已配对设备浏览或同步，请勿选择含私密文件的目录','shared',!!s.shared)+
+   dirRow('ADB 工具（adb.exe）',s.adb||'自动查找（内置或系统 PATH）','仅在主动打开 USB 与投屏工具时使用','adb',!!s.adb)+
+   dirRow('投屏工具（scrcpy.exe）',s.scrcpy||'自动查找（内置或系统 PATH）','请使用可信来源的 scrcpy 可执行文件','scrcpy',!!s.scrcpy)
+  return ['Windows 设置与权限',
+   sysBlock+dirs+'<div class="actions tools">'+secondary('winConfigureAgent','配置本地 Agent 权限策略','shield')+secondary('androidDevices','打开 USB 与投屏','devices')+'</div>',
+   mainBtn('close','完成'),true]
+ }
+ if(modal==='androidDevices'){
+  const st=adbState||{busy:false,status:'未连接传输通道',message:'',devices:[]}
+  const devs=st.devices||[]
+  const devRows=devs.length?devs.map(d=>{
+   const ok=d.state==='device'
+   const stateText={device:'已授权',unauthorized:'未授权',offline:'离线'}[d.state]||d.state
+   const checked=adbSelected.includes(d.serial)
+   return '<label class="toggle"><input type="checkbox" class="adbDevCheck" data-serial="'+esc(d.serial)+'" '+(checked?'checked ':'')+(!ok?'disabled':'')+'>'+
+    '<span class="grow"><strong>'+esc(d.model)+'</strong><br><span class="small">'+esc(d.serial)+'</span></span>'+
+    '<span class="pill '+(ok?'ok':'warn')+'">'+esc(stateText)+'</span></label>'
+  }).join(''):blank('devices','点击「刷新设备」扫描 USB 或无线调试设备')
+  const msgBox=st.message?'<div class="panel" style="margin:8px 0"><p style="margin:0;color:var(--fg)">'+esc(st.message)+'</p></div>':''
+  return ['Android 设备（USB 与投屏）',
+   meta('免调试控机已支持直接通过「双端实时互联 → 操控手机」使用；此处提供进阶 USB 通道、scrcpy 多机投屏与无线调试。')+
+   '<div class="actions tools">'+
+   mainBtn('adbList',st.busy?'执行中…':'刷新设备','scan',st.busy)+
+   secondary('adbBattery','查询电量','doc',st.busy||!adbSelected.length)+
+   secondary('adbMirror:ro','只读投屏','devices',st.busy||!adbSelected.length)+
+   secondary('adbMirror:ctrl','投屏并控制','play',st.busy||!adbSelected.length)+'</div>'+
+   '<div class="panel">'+devRows+'<label class="toggle switch-row" style="margin-top:6px"><span>投屏时转发手机音频（需 Android 11+ 与新版 scrcpy）</span><input type="checkbox" class="switch" id="adbAudioToggle" '+(adbAudio?'checked':'')+'></label></div>'+
+   '<div class="actions tools">'+
+   secondary('adbMedia:88','上一曲','',st.busy||!adbSelected.length)+
+   secondary('adbMedia:85','播放/暂停','',st.busy||!adbSelected.length)+
+   secondary('adbMedia:87','下一曲','',st.busy||!adbSelected.length)+
+   secondary('adbMedia:25','音量−','',st.busy||!adbSelected.length)+
+   secondary('adbMedia:24','音量＋','',st.busy||!adbSelected.length)+'</div>'+
+   '<div class="panel"><div class="spread"><div><div class="perm-title">USB 传输通道</div>'+meta(st.status)+'</div></div>'+
+   '<div class="actions tools" style="margin-bottom:0">'+
+   secondary('adbUsb:send','USB 发送到手机','send',st.busy||!adbSelected.length)+
+   secondary('adbUsb:receive','USB 从手机接收','down',st.busy||!adbSelected.length)+
+   secondary('adbUsb:disconnect','断开通道','close',st.busy)+'</div></div>'+
+   '<div class="panel"><div class="perm-title">无线调试连接</div>'+meta('手机开发者选项 → 无线调试，先填配对端口和 6 位码配对一次，再连 IP:端口')+
+   '<div class="input-row"><input id="adbEndpoint" autocomplete="off" placeholder="192.168.1.10:37123" value="'+esc(adbEndpoint)+'">'+
+   '<input id="adbCode" autocomplete="off" maxlength="6" placeholder="6位配对码" style="max-width:128px" value="'+esc(adbCode)+'"></div>'+
+   '<div class="actions tools" style="margin-bottom:0">'+
+   secondary('adbPair','无线配对','shield',st.busy||!adbEndpoint.trim()||!adbCode.trim())+
+   secondary('adbConnect','无线连接','wifi',st.busy||!adbEndpoint.trim())+'</div></div>'+
+   msgBox,
+   secondary('windowsSettings','工具路径设置','adjust')+mainBtn('close','关闭'),true]
+ }
  if(modal==='offer'&&incoming?.kind==='collabOffer'){
   const label={
    list:'查看只读共享目录列表',
@@ -167,8 +318,10 @@ function collaborationDialog(back){
    :blank('folder',sharedLoaded?'当前目录为空（可上传文件或新建文件夹）':'点击「浏览目录」向对方请求查看共享目录（默认共享随传收件箱）')
   const crumb='/'+sharedPath
   const errBox=sharedError?'<div class="panel" style="border-color:var(--pending);margin:8px 0"><p class="warn" style="margin:0">'+esc(sharedError)+'</p></div>':''
+  const canReqFiles=liveInfo&&sharedTarget&&liveInfo.pin===sharedTarget.fingerprint&&liveInfo.remoteCapabilities?.remoteFiles===false
   return ['远程文件 · '+endpoint(peer),
    '<p>当前路径：<code>'+esc(crumb)+'</code>'+(sharedLoaded?' · 共 '+items.length+' 项':'')+'</p>'+errBox+
+   (canReqFiles?'<div class="perm-callout"><p>对方当前浏览/下载需每次确认，可一键请求开启「免确认共享」。</p>'+mainBtn('requestCap:remoteFiles','请求免确认授权','shield')+'</div>':'')+
    '<div class="actions tools">'+
    (sharedPath?secondary('browseUp','返回上级','right',working):'')+
    mainBtn('collabBrowse',sharedLoaded?'刷新目录':'浏览目录','scan',working)+
@@ -185,8 +338,8 @@ function collaborationDialog(back){
   const st=peerStatuses[liveInfo.pin]
   const pcAllowed=liveInfo.remoteCapabilities?.phoneControl
   let warn=''
-  if(pcAllowed===false)warn='<div class="panel" style="border-color:var(--pending);margin:8px 0"><p class="warn" style="margin:0">手机尚未开启控机授权 · 请在手机「授权 → 本机」打开「允许该设备免调试控机与 Agent 自动化」开关</p></div>'
-  else if(st&&st.accessibility===false)warn='<div class="panel" style="border-color:var(--pending);margin:8px 0"><p class="warn" style="margin:0">手机尚未开启无障碍服务 · 请在手机「设置 → Android 存储与通知 → 无障碍控机与自动化」开启</p></div>'
+  if(pcAllowed===false)warn='<div class="perm-callout"><p>手机尚未允许控机与自动化，点击右侧按钮直接向手机弹出授权窗口。</p>'+mainBtn('requestCap:phoneControl','请求手机授权','shield')+'</div>'
+  else if(st&&st.accessibility===false)warn='<div class="perm-callout"><p>手机尚未开启系统无障碍服务，点击右侧按钮在手机直接打开权限指引。</p>'+mainBtn('requestPhoneGuide','在手机打开指引','right')+'</div>'
   const errUi=phoneError?'<div class="panel" style="border-color:var(--pending);margin:8px 0"><p class="warn" style="margin:0">'+esc(phoneError)+'</p></div>':''
   const screenUi=phoneShot
    ?'<div id="phoneScreen" class="phone-screen" role="application" aria-label="手机画面控制区"><img src="data:'+esc(phoneShot.mime||'image/jpeg')+';base64,'+phoneShot.base64+'" draggable="false" alt="手机实时画面"></div>'
@@ -204,12 +357,12 @@ function collaborationDialog(back){
    '<div class="spread" style="gap:8px;margin:8px 0"><input id="phoneText" maxlength="2048" placeholder="直接输入中文或英文到手机输入框…" value="'+esc(phoneText)+'">'+
    mainBtn('phoneSetText','输入到手机','send',!phoneText)+'</div>'+
    (phoneTree?meta('前台应用：'+(phoneTree.package||'未知')+' · 共 '+phoneTree.count+' 个控件（点击下方标签直接触发）')+treeRows:''),
-   mainBtn('close','关闭')]
+   mainBtn('close','关闭'),true]
  }
  if(modal==='remotePad'){
   if(!liveInfo)return ['手机遥控电脑','<p>请先在首页选择已配对的电脑并点击「双端实时互联」，再使用触控板和键盘遥控</p>',mainBtn('close','完成')]
   const rcAllowed=liveInfo.remoteCapabilities?.remoteControl
-  const rcWarn=rcAllowed===false?'<div class="panel" style="border-color:var(--pending);margin:8px 0"><p class="warn" style="margin:0">对方尚未开启遥控权限 · 请在电脑端「授权 → 本机」打开「允许该设备遥控本机」开关</p></div>':''
+  const rcWarn=rcAllowed===false?'<div class="perm-callout"><p>对方尚未允许远程遥控，点击右侧按钮直接向对方弹出授权确认框。</p>'+mainBtn('requestCap:remoteControl','请求对方授权','shield')+'</div>':''
   return ['遥控 '+esc(liveInfo.peer),
    rcWarn+'<p class="small">在下方触控区滑动移动指针，轻点左键；可发送文字、方向键、媒体与锁屏指令</p>'+
    '<div id="touchpad" class="touchpad" role="application" aria-label="远程触控板">在此区域拖动控制鼠标 · 轻点左键</div>'+
@@ -227,6 +380,8 @@ function collaborationDialog(back){
    mainBtn('close','关闭')]
  }
  if(modal==='notifCenter'){
+  const nAllowed=liveInfo&&liveInfo.remoteCapabilities?.notifications===false
+  const nWarn=nAllowed?'<div class="perm-callout"><p>对方尚未开启手机通知实时同步，点击右侧按钮直接向对方请求授权。</p>'+mainBtn('requestCap:notifications','请求开启通知同步','shield')+'</div>':''
   const rows=liveNotifications.length?liveNotifications.map((n,i)=>{
    const replyUi=n.canReply?'<div class="spread" style="gap:6px;margin-top:6px"><input class="replyInput" data-key="'+esc(n.key)+'" placeholder="输入回复…" value="'+esc(replyDrafts[n.key]||'')+'">'+
     secondary('notifReply:'+i,'回复','send')+'</div>':''
@@ -234,7 +389,7 @@ function collaborationDialog(back){
     secondary('notifDismiss:'+i,'清除','close')+'</div><p style="margin:6px 0">'+esc(n.text)+'</p>'+replyUi+'</div>'
   }).join(''):blank('history','实时协同期间收到的手机通知会显示在这里（自动过滤验证码）')
   return ['实时手机通知',
-   '<p class="small">仅显示手机白名单应用的公开通知。支持直接回复（如支持快速回复）或从手机通知栏清除。</p>'+rows,
+   nWarn+'<p class="small">仅显示手机白名单应用的公开通知。支持直接回复（如支持快速回复）或从手机通知栏清除。</p>'+rows,
    mainBtn('close','完成')]
  }
  if(modal==='relay'){
@@ -262,9 +417,74 @@ function collaborationDialog(back){
 
 function collaborationAction(id,n,param=''){
  if(['windowsSettings','androidDevices','androidOptions','fixFirewall'].includes(id)){
-  if(working&&id!=='fixFirewall')notify('请先完成当前任务')
+  if(working&&id!=='fixFirewall'&&id!=='androidOptions')notify('请先完成当前任务')
   else send(id)
   return true
+ }
+ if(id==='requestCap'){
+  if(!liveInfo||!param)return true
+  send('liveSend',{data:{type:'capRequest',capability:param}})
+  notify('已向对方弹出权限请求，请在对方屏幕上点「允许」')
+  return true
+ }
+ if(id==='requestPhoneGuide'){
+  if(!liveInfo)return true
+  send('liveSend',{data:{type:'openGuide',focus:'accessibility'}})
+  notify('已在对方手机打开权限指引')
+  return true
+ }
+ if(id==='answerCap'){
+  if(capOffer){
+   send('answerCap',{pin:capOffer.pin,capability:capOffer.capability,allow:param==='allow'})
+   capOffer=null
+  }
+  modal='';draw();return true
+ }
+ if(['androidState','androidOpenAccessibility','androidOpenAppDetails','androidOpenNotifAccess','androidRequestPostNotif','androidOpenInstallPerm','androidNotifApps','androidNotifMessages'].includes(id)){
+  send(id);return true
+ }
+ if(id==='androidPickDir'||id==='androidClearDir'){
+  send(id,{field:param});return true
+ }
+ if(id==='androidSaveNotifApps'){
+  send('androidSaveNotifApps',{apps:androidNotifAppDraft})
+  modal='androidOptions';draw();return true
+ }
+ if(id==='androidPickNotifMsg'){
+  const item=androidNotifMsgs?.items?.[n]
+  if(item){
+   draftText=item.label+'\n'+item.content
+   modal='compose';page=0;notify('已填入所选通知内容');draw()
+  }
+  return true
+ }
+ if(id==='androidExportFile'){
+  const f=androidInboxFiles[n]
+  if(f){modal='';draw();send('androidExportFile',{name:f.name})}
+  return true
+ }
+ if(id==='winPick'||id==='winReset'){
+  send(id,{field:param});return true
+ }
+ if(id==='winConfigureAgent'){
+  send('winConfigureAgent');return true
+ }
+ if(id==='adbList'){send('adbList');return true}
+ if(id==='adbBattery'){if(adbSelected.length)send('adbBattery',{serial:adbSelected[0]});return true}
+ if(id==='adbMirror'){if(adbSelected.length)send('adbMirror',{serials:adbSelected,control:param==='ctrl',audio:adbAudio});return true}
+ if(id==='adbMedia'){
+  const lbl={88:'上一曲',85:'播放/暂停',87:'下一曲',25:'音量−',24:'音量＋'}[n]||'媒体'
+  if(adbSelected.length)send('adbMedia',{serial:adbSelected[0],key:n,label:lbl})
+  return true
+ }
+ if(id==='adbUsb'){
+  send('adbUsb',{mode:param,serial:adbSelected[0]||''});return true
+ }
+ if(id==='adbPair'){
+  send('adbPair',{endpoint:adbEndpoint.trim(),code:adbCode.trim()});return true
+ }
+ if(id==='adbConnect'){
+  send('adbConnect',{endpoint:adbEndpoint.trim()});return true
  }
  if(id==='lang'){
   if(window.AnyTossI18n){window.AnyTossI18n.toggle();draw()}
@@ -534,6 +754,55 @@ function collaborationEvent(m){
   case 'livePeerCaps':
    if(liveInfo&&liveInfo.pin===m.pin)liveInfo.remoteCapabilities=m.capabilities||{}
    return true
+  case 'liveCapOffer':
+   capOffer=m
+   if(modal!=='offer')modal='capOffer'
+   else notify(m.peer+' 请求开启「'+m.label+'」')
+   return true
+  case 'liveCapApproved':
+   if(liveInfo&&liveInfo.pin===m.pin&&m.capability){
+    liveInfo.remoteCapabilities={...(liveInfo.remoteCapabilities||{}),[m.capability]:true}
+   }
+   notify('对方已允许「'+(m.label||m.capability)+'」')
+   if(modal==='phoneControl'&&m.capability==='phoneControl'){
+    phoneError='';collaborationAction('phoneShot',0)
+   }
+   return true
+  case 'androidState':
+   androidState=m.data||androidState
+   if(m.open){androidGuideFocus=m.focus||'';modal='androidOptions'}
+   return true
+  case 'androidNotifApps':
+   androidNotifApps={connected:!!m.connected,apps:m.apps||[]}
+   androidNotifAppDraft=(m.apps||[]).filter(a=>a.allowed).map(a=>a.pkg)
+   modal='androidNotifApps'
+   return true
+  case 'androidNotifMessages':
+   androidNotifMsgs={connected:!!m.connected,allowedCount:m.allowedCount||0,items:m.items||[]}
+   modal='androidNotifMessages'
+   return true
+  case 'androidInbox':
+   androidInboxFiles=m.files||[]
+   modal='androidInbox'
+   return true
+  case 'androidInstallPerm':
+   modal='androidInstallPerm'
+   return true
+  case 'winSettings':
+   winSettings=m
+   if(typeof m.firewallOk==='boolean')firewallOk=m.firewallOk
+   if(m.open)modal='windowsSettings'
+   return true
+  case 'adbState':{
+   const prevCount=(adbState.devices||[]).length
+   adbState={busy:!!m.busy,status:m.status||adbState.status,message:m.message??adbState.message,devices:m.devices||adbState.devices||[]}
+   const valid=new Set(adbState.devices.filter(d=>d.state==='device').map(d=>d.serial))
+   adbSelected=adbSelected.filter(s=>valid.has(s))
+   if(!adbSelected.length&&valid.size===1)adbSelected=[Array.from(valid)[0]]
+   if(m.open)modal='androidDevices'
+   else if(prevCount!==adbState.devices.length&&modal==='androidDevices')return true
+   return modal==='androidDevices'||!!m.open
+  }
   case 'liveDenied':
    if(liveInfo&&liveInfo.pin===m.pin&&m.capability){
     liveInfo.remoteCapabilities={...(liveInfo.remoteCapabilities||{}),[m.capability]:false}
@@ -608,6 +877,17 @@ document.addEventListener('input',e=>{
   const b=document.querySelector('[data-go="phoneSetText"]');if(b)b.disabled=!phoneText
  }
  if(e.target.id==='newFolderName')newFolderName=e.target.value
+ if(e.target.id==='adbEndpoint'){
+  adbEndpoint=e.target.value
+  const b1=document.querySelector('[data-go="adbPair"]'),b2=document.querySelector('[data-go="adbConnect"]')
+  if(b1)b1.disabled=adbState.busy||!adbEndpoint.trim()||!adbCode.trim()
+  if(b2)b2.disabled=adbState.busy||!adbEndpoint.trim()
+ }
+ if(e.target.id==='adbCode'){
+  adbCode=e.target.value
+  const b1=document.querySelector('[data-go="adbPair"]')
+  if(b1)b1.disabled=adbState.busy||!adbEndpoint.trim()||!adbCode.trim()
+ }
  if(e.target.classList?.contains('replyInput'))replyDrafts[e.target.dataset.key]=e.target.value
  if(e.target.id==='devGroup'&&entry)setGroupTag(entry.fingerprint,e.target.value)
 })
@@ -626,6 +906,20 @@ document.addEventListener('change',e=>{
  }
  if(e.target.id==='relayPeer'){relayPeer=e.target.value;draw()}
  if(e.target.id==='relayP2p'){relayP2p=e.target.checked;draw()}
+ if(e.target.id==='winAutoToggle'){send('winShell',{auto:e.target.checked})}
+ if(e.target.id==='winMenuToggle'){send('winShell',{menu:e.target.checked})}
+ if(e.target.id==='adbAudioToggle'){adbAudio=e.target.checked}
+ if(e.target.classList?.contains('adbDevCheck')){
+  const ser=e.target.dataset.serial
+  if(e.target.checked){if(!adbSelected.includes(ser))adbSelected.push(ser)}
+  else adbSelected=adbSelected.filter(s=>s!==ser)
+  draw()
+ }
+ if(e.target.classList?.contains('notifAppToggle')){
+  const pkg=e.target.dataset.pkg
+  if(e.target.checked){if(!androidNotifAppDraft.includes(pkg))androidNotifAppDraft.push(pkg)}
+  else androidNotifAppDraft=androidNotifAppDraft.filter(p=>p!==pkg)
+ }
 })
 
 // Pointer-based touchpad events for Phone -> PC remote control.

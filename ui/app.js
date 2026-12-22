@@ -215,7 +215,7 @@ function settings(){
  '<label class="toggle switch-row"><span>允许附近设备发现本机</span><input id="advertise" class="switch" type="checkbox" '+(advertise?'checked ':'')+(working?'disabled':'')+'></label>'+
  meta('仅在局域网广播设备名与公钥指纹，关闭后仍可手动连接')+'</div>'+
  (mobile?'<div class="panel"><h3>后台传输</h3><label class="toggle switch-row"><span>离开页面后继续收发</span><input type="checkbox" class="switch" id="background" '+(background?'checked ':'')+(working?'disabled':'')+'></label>'+meta('任务期间通过通知保活，可随时从通知停止')+'</div>':'')+
- '<div class="panel">'+(mobile?line('adjust','Android 存储与通知','自动导出、只读共享和通知分享','androidOptions'):line('adjust','Windows 设置','收件目录、共享、开机启动和右键发送','windowsSettings'))+
+ '<div class="panel">'+(mobile?line('shield','权限指引、存储与通知',typeof androidPermSummary==='function'?androidPermSummary():'无障碍控机、通知同步和共享目录','androidOptions'):line('adjust','Windows 设置与权限','防火墙放行、收件目录、开机启动和右键发送','windowsSettings'))+
  line('palette','界面语言',window.AnyTossI18n?.get()==='en'?'English · 切换为中文':'简体中文 · Switch to English','lang')+
  line('inbox',mobile?'打开收件箱并导出':'打开收件箱',mobile?'应用私有目录 · 卸载前请导出':inboxPath||'用户目录 / AnyToss / Inbox','inbox')+
  line('history','清理续传缓存','仅删除中断片段，不影响已保存文件','clearParts')+
@@ -235,10 +235,10 @@ function content(){
 }
 function dialog(animate=false){
  if(!modal)return ''
- let heading='',body='',buttons=''
+ let heading='',body='',buttons='',wide=false
  const back=secondary('close','取消')
  const extra=collaborationDialog(back)
- if(extra){[heading,body,buttons]=extra}
+ if(extra){[heading,body,buttons,wide]=extra}
  else if(modal==='appearance'){
   heading='外观';body=appearance();buttons=mainBtn('close','完成')
  }else if(modal==='code'){
@@ -300,8 +300,8 @@ function dialog(animate=false){
  }else if(modal==='wipe'){
   heading='清空传输记录？';body='<p>收件箱中的文件会保留。</p>';buttons=back+mainBtn('wipeNow','清空')
  }else return ''
- return '<div class="sheet-wrap'+(animate?' entering':'')+'"><section role="dialog" class="sheet" aria-modal="true" aria-labelledby="prompt"><div class="spread"><h2 id="prompt">'+heading+'</h2>'+
-  (modal==='offer'?'':iconBtn('close','close','关闭'))+'</div><div class="sheet-body">'+body+'</div><div class="actions">'+buttons+'</div></section></div>'
+ return '<div class="sheet-wrap'+(animate?' entering':'')+'"><section role="dialog" class="sheet'+(wide?' sheet-wide':'')+'" aria-modal="true" aria-labelledby="prompt"><div class="spread"><h2 id="prompt">'+heading+'</h2>'+
+  (modal==='offer'||modal==='capOffer'?'':iconBtn('close','close','关闭'))+'</div><div class="sheet-body">'+body+'</div><div class="actions">'+buttons+'</div></section></div>'
 }
 function applyTheme(){
  const app=$('.app')
@@ -546,7 +546,7 @@ window.onHost=m=>{
  draw()
 }
 window.appBack=()=>{
- if(modal){activate(modal==='offer'?'decline':'close');return true}
+ if(modal){activate(modal==='offer'?'decline':modal==='capOffer'?'answerCap:deny':'close');return true}
  if(page!==0){activate('home');return true}
  if(working){notify('请先停止或完成当前任务');return true}
  return false
@@ -564,7 +564,7 @@ document.addEventListener('dblclick',e=>{
 document.addEventListener('click',e=>{
  const button=e.target.closest('[data-go]')
  if(button)activate(button.dataset.go)
- else if(e.target.classList.contains('sheet-wrap')&&modal!=='offer')activate('close')
+ else if(e.target.classList.contains('sheet-wrap')&&modal!=='offer'&&modal!=='capOffer')activate('close')
 })
 document.addEventListener('input',e=>{
  if(e.target.id==='host')manualHost=e.target.value

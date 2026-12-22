@@ -78,8 +78,8 @@ sealed partial class TossWindow : Form {
         tray.ContextMenuStrip = new ContextMenuStrip();
         tray.ContextMenuStrip.Items.Add("打开随传",null,(_,_)=>Restore());
         tray.ContextMenuStrip.Items.Add("打开收件箱",null,(_,_)=>{try{Inbox();}catch(Exception ex){MessageBox.Show(ex.Message,Text);}});
-        tray.ContextMenuStrip.Items.Add("Windows 设置",null,(_,_)=>{Restore();Settings();});
-        tray.ContextMenuStrip.Items.Add("Android 设备",null,(_,_)=>{Restore();Devices();});
+        tray.ContextMenuStrip.Items.Add("Windows 设置",null,(_,_)=>{Restore();EmitWinSettings(true);});
+        tray.ContextMenuStrip.Items.Add("Android 设备",null,(_,_)=>{Restore();OpenAndroidDevices();});
         tray.ContextMenuStrip.Items.Add("退出",null,(_,_)=>Close());
         tray.DoubleClick += (_,_)=>Restore();
         tray.BalloonTipClicked += (_,_)=>Restore();
@@ -245,8 +245,12 @@ sealed partial class TossWindow : Form {
                             tray.ShowBalloonTip(4000,title,body.Length>180?body[..180]:body,ToolTipIcon.Info);
                     }
                 }
+                if(kind=="liveOpenGuide"){
+                    EmitWinSettings(true);
+                    return;
+                }
                 if(kind=="idle")running=sendingFiles=false;
-                if((kind is "offer" or "pairOffer" or "collabOffer")&&!Visible)tray.ShowBalloonTip(4000,"AnyToss","收到请求，请打开随传确认。",ToolTipIcon.Info);
+                if((kind is "offer" or "pairOffer" or "collabOffer" or "liveCapOffer")&&!Visible)tray.ShowBalloonTip(4000,"AnyToss","收到新请求，请打开随传确认。",ToolTipIcon.Info);
                 core.PostWebMessageAsJson(line);
                 if(kind=="init"){
                     ready=true;
@@ -304,7 +308,26 @@ sealed partial class TossWindow : Form {
             if(Checking&&cmd=="updateCheck")return;
 #endif
             switch(cmd){
-                case "windowsSettings":Post(Settings);break;
+                case "windowsSettings":Post(()=>EmitWinSettings(true));break;
+                case "winPick":{
+                    string f=m.GetProperty("field").GetString()??"";
+                    Post(()=>{try{PickWinSetting(f);}catch(Exception ex){Emit(new{kind="notice",text=ex.Message});}});
+                    break;
+                }
+                case "winReset":{
+                    string f=m.GetProperty("field").GetString()??"";
+                    Post(()=>ResetWinSetting(f));
+                    break;
+                }
+                case "winShell":{
+                    bool? autoVal=m.TryGetProperty("auto",out var a1)&&a1.ValueKind is JsonValueKind.True or JsonValueKind.False?a1.GetBoolean():null;
+                    bool? menuVal=m.TryGetProperty("menu",out var m1)&&m1.ValueKind is JsonValueKind.True or JsonValueKind.False?m1.GetBoolean():null;
+                    Post(()=>ToggleWinShell(autoVal,menuVal));
+                    break;
+                }
+                case "winConfigureAgent":
+                    Post(()=>{try{ConfigureAgent();Emit(new{kind="notice",text="已打开本地 Agent 权限配置"});}catch(Exception ex){Emit(new{kind="notice",text=ex.Message});}});
+                    break;
                 case "winDrag":if(!Checking)WindowChrome.BeginDrag(Handle);break;
                 case "winMin":if(!Checking)WindowState=FormWindowState.Minimized;break;
                 case "winMax":
@@ -315,7 +338,12 @@ sealed partial class TossWindow : Form {
                     break;
                 case "winClose":if(!Checking)Close();break;
                 case "fixFirewall":if(!Checking)Post(FixFirewall);break;
-                case "androidDevices":Post(Devices);break;
+                case "androidDevices":Post(OpenAndroidDevices);break;
+                case "adbList":case "adbBattery":case "adbMirror":case "adbMedia":case "adbUsb":case "adbPair":case "adbConnect":{
+                    var clone=m.Clone();
+                    Post(()=>{try{HandleAdbCommand(cmd,clone);}catch(Exception ex){EmitAdbState(busy:false,message:ex.Message);}});
+                    break;
+                }
                 case "presence":
                     if(!Checking)Write(new{cmd,enabled=m.TryGetProperty("enabled",out var en)&&en.ValueKind==JsonValueKind.True,
                         advertise=!m.TryGetProperty("advertise",out var adv)||adv.ValueKind!=JsonValueKind.False});
@@ -383,6 +411,9 @@ sealed partial class TossWindow : Form {
                     break;
                 case "pairCapability":
                     Write(new{cmd,pin=m.GetProperty("pin").GetString(),capability=m.GetProperty("capability").GetString(),enabled=m.GetProperty("enabled").GetBoolean()});
+                    break;
+                case "answerCap":
+                    Write(new{cmd,pin=m.GetProperty("pin").GetString(),capability=m.GetProperty("capability").GetString(),allow=m.GetProperty("allow").GetBoolean()});
                     break;
                 case "pair":
                 case "send":
