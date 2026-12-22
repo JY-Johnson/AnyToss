@@ -769,25 +769,25 @@ input[type=checkbox].switch:disabled{opacity:.42;cursor:not-allowed}
  .md .nav[aria-pressed=true] .nav-ico{background:var(--md-sec-cont);color:var(--md-on-sec-cont)}
 }
 @media(max-width:599px){
- /* Official Material 3 Docked Navigation Bar with 64x32 SecondaryContainer Active Indicator Pill */
- .app.md .frame{flex-direction:column-reverse}
+ /* Material 3 Expressive Floating Capsule Navigation Bar with SecondaryContainer Icon Indicator */
  .app.md nav{
-  position:static;left:auto;right:auto;bottom:auto;width:100%;
-  border-radius:0;border:0;backdrop-filter:none;box-shadow:none;
-  background:var(--md-surf-cont);
-  padding:10px 8px calc(12px + var(--safe-bottom));gap:0;
+  border:1px solid var(--md-outline-var);
+  background:color-mix(in srgb,var(--md-surf-high) 92%,transparent);
+  backdrop-filter:blur(18px) saturate(140%);
+  box-shadow:0 4px 14px rgba(29,27,32,.14),0 1px 3px rgba(29,27,32,.08);
+  padding:5px 8px;gap:0;
  }
- .app.md .main{padding:16px var(--pad) 24px}
+ .app.md.night nav{box-shadow:0 6px 22px rgba(0,0,0,.5),0 1px 4px rgba(0,0,0,.3)}
  .app.md .nav{
-  background:transparent;padding:0;gap:4px;min-height:56px;
-  font-size:12px;font-weight:500;color:var(--muted);border-radius:0;
+  background:transparent;padding:2px 0;gap:2px;min-height:50px;
+  font-size:11px;font-weight:500;color:var(--muted);border-radius:999px;
  }
  .app.md .nav:hover{background:transparent}
- .app.md .nav .nav-ico{width:64px;height:32px;border-radius:999px}
+ .app.md .nav .nav-ico{width:54px;height:28px;border-radius:999px}
  .app.md .nav:hover .nav-ico{background:var(--hover)}
  .app.md .nav[aria-pressed=true]{background:transparent;color:var(--fg);font-weight:600}
  .app.md .nav[aria-pressed=true] .nav-ico{background:var(--md-sec-cont);color:var(--md-on-sec-cont)}
- .app.md .msg{bottom:90px}
+ .app.md .msg{bottom:calc(82px + var(--safe-bottom))}
 }
 /* M3 Dialog (28dp radius, surfaceContainerHigh, zero border) */
 .md .sheet{
