@@ -34,6 +34,8 @@ public final class MainActivity extends Activity {
     private boolean ready, busy, foreground, ongoing, liveActive, presenceWanted, presenceAdvertise = true;
     private ClipboardManager.OnPrimaryClipChangedListener clipListener;
     private android.net.wifi.WifiManager.MulticastLock multicastLock;
+    private volatile android.net.Network wifiNetwork;
+    private android.net.ConnectivityManager.NetworkCallback wifiCallback;
     private final List<String> beforeReady=new ArrayList<>();
     private Intent shared;
     private Uri folder;
@@ -46,6 +48,7 @@ public final class MainActivity extends Activity {
             capture=new File(new File(getCacheDir(),"connection-code"),new File(state.getString("capture")).getName());
         inbox=getFilesDir().toPath().resolve("Inbox");
         if(state==null)shared=getIntent();
+        registerWifiBinding();
         client=new Client(()->new ReceiverKey().create(),inbox,Build.MODEL,
                 json->runOnUiThread(()->emit(json)),getFilesDir().toPath());
         options=new AndroidOptions(this,client,io,inbox,
@@ -523,6 +526,34 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(code,permissions,grants);
         if(code==91)client.event("background","enabled",grants.length>0&&grants[0]==android.content.pm.PackageManager.PERMISSION_GRANTED&&TransferService.available(this));
     }
+    private void registerWifiBinding(){
+        try{
+            android.net.ConnectivityManager cm=getSystemService(android.net.ConnectivityManager.class);
+            if(cm==null)return;
+            // Seed current Wi-Fi network immediately if already connected.
+            for(android.net.Network net:cm.getAllNetworks()){
+                android.net.NetworkCapabilities caps=cm.getNetworkCapabilities(net);
+                if(caps!=null&&caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)){
+                    wifiNetwork=net;break;
+                }
+            }
+            wifiCallback=new android.net.ConnectivityManager.NetworkCallback(){
+                @Override public void onAvailable(android.net.Network network){wifiNetwork=network;}
+                @Override public void onLost(android.net.Network network){if(network.equals(wifiNetwork))wifiNetwork=null;}
+            };
+            cm.registerNetworkCallback(new android.net.NetworkRequest.Builder()
+                    .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI).build(),wifiCallback);
+            Nearby.setSocketBinder(ds->{
+                android.net.Network net=wifiNetwork;
+                if(net!=null)try{net.bindSocket(ds);}catch(IOException|RuntimeException ignored){}
+            });
+            Lan.setLanSocketBinder(s->{
+                android.net.Network net=wifiNetwork;
+                if(net!=null)try{net.bindSocket(s);}catch(IOException|RuntimeException ignored){}
+            });
+        }catch(RuntimeException ignored){}
+    }
+
     private void acquireMulticast(){
         try{
             if(multicastLock==null){
@@ -613,6 +644,13 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy(){
         ready=false;
         liveActive=false;
+        if(wifiCallback!=null){
+            try{getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(wifiCallback);}
+            catch(RuntimeException ignored){}
+            wifiCallback=null;
+        }
+        Nearby.setSocketBinder(null);
+        Lan.setLanSocketBinder(null);
         releaseMulticast();
         NotificationShare.setLiveForwarder(null,null);
         detachClipboardWatcher();

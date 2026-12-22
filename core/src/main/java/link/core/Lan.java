@@ -75,13 +75,20 @@ public final class Lan implements Closeable {
         return addr instanceof Inet4Address && (addr.isSiteLocalAddress() || addr.isLoopbackAddress());
     }
 
+    private static volatile Consumer<Socket> lanSocketBinder = s -> {};
+    public static void setLanSocketBinder(Consumer<Socket> binder) {
+        lanSocketBinder = binder == null ? s -> {} : binder;
+    }
+
     public static List<String> interfaces() throws SocketException {
         List<String> list = new ArrayList<>();
         for (NetworkInterface nic : Collections.list(NetworkInterface.getNetworkInterfaces())) {
             try {
-                if (!nic.isUp() || nic.isLoopback()) continue;
+                if (!nic.isUp() || nic.isLoopback() || nic.isPointToPoint()) continue;
                 String name = (nic.getName() + " " + nic.getDisplayName()).toLowerCase(Locale.ROOT);
-                if (name.contains("clash") || name.contains("tun") || name.contains("tap")) continue;
+                if (name.contains("clash") || name.contains("tun") || name.contains("tap")
+                        || name.contains("rmnet") || name.contains("ccmni") || name.contains("pdp") || name.contains("dummy"))
+                    continue;
                 for (InetAddress ip : Collections.list(nic.getInetAddresses())) {
                     if (local(ip) && !ip.isLoopbackAddress()) list.add(ip.getHostAddress());
                 }
@@ -172,8 +179,10 @@ public final class Lan implements Closeable {
         InetAddress ip=address(host);
         SSLContext context=client(code,identity);
         status.accept("正在建立实时协同连接");
-        SSLSocket socket=track((SSLSocket)context.getSocketFactory().createSocket());
-        socket.connect(new InetSocketAddress(ip,port),8000);
+        Socket tcp=track(new Socket());
+        if(!ip.isLoopbackAddress())lanSocketBinder.accept(tcp);
+        tcp.connect(new InetSocketAddress(ip,port),8000);
+        SSLSocket socket=track((SSLSocket)context.getSocketFactory().createSocket(tcp,host,port,true));
         boolean modern=handshake(socket,true);
         if(!modern)throw new IOException("对端不支持实时协同，请升级客户端");
         String remote=pin((X509Certificate)socket.getSession().getPeerCertificates()[0]);
@@ -201,8 +210,10 @@ public final class Lan implements Closeable {
             offer = inspect(items.get(0).name(), items.get(0).source());
         }
         status.accept("正在连接并核对接收端指纹");
-        SSLSocket socket = track((SSLSocket) context.getSocketFactory().createSocket());
-        socket.connect(new InetSocketAddress(ip, port), 8000);
+        Socket tcp = track(new Socket());
+        if(!ip.isLoopbackAddress())lanSocketBinder.accept(tcp);
+        tcp.connect(new InetSocketAddress(ip, port), 8000);
+        SSLSocket socket = track((SSLSocket) context.getSocketFactory().createSocket(tcp, host, port, true));
         boolean modern=handshake(socket,identity!=null);
         String remote=pin((X509Certificate)socket.getSession().getPeerCertificates()[0]);
         status.verified(remote);

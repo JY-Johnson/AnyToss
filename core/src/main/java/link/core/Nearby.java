@@ -38,13 +38,20 @@ public final class Nearby {
         return payload != null && payload.startsWith(PROBE_PREFIX);
     }
 
-    private static List<InterfaceAddress> lanAddresses() throws SocketException {
+    private static volatile Consumer<DatagramSocket> socketBinder = s -> {};
+    public static void setSocketBinder(Consumer<DatagramSocket> binder) {
+        socketBinder = binder == null ? s -> {} : binder;
+    }
+
+    static List<InterfaceAddress> lanAddresses() throws SocketException {
         List<InterfaceAddress> out = new ArrayList<>();
         for (NetworkInterface nic : Collections.list(NetworkInterface.getNetworkInterfaces())) {
             try {
                 if (!nic.isUp() || nic.isLoopback() || nic.isPointToPoint()) continue;
                 String name = (nic.getName() + " " + nic.getDisplayName()).toLowerCase(Locale.ROOT);
-                if (name.contains("clash") || name.contains("tun") || name.contains("tap") || name.contains("vethernet") || name.contains("wsl") || name.contains("vmware") || name.contains("virtualbox"))
+                if (name.contains("clash") || name.contains("tun") || name.contains("tap") || name.contains("vethernet")
+                        || name.contains("wsl") || name.contains("vmware") || name.contains("virtualbox")
+                        || name.contains("rmnet") || name.contains("ccmni") || name.contains("pdp") || name.contains("dummy"))
                     continue;
                 for (InterfaceAddress ia : nic.getInterfaceAddresses()) {
                     InetAddress addr = ia.getAddress();
@@ -66,6 +73,7 @@ public final class Nearby {
             List<InterfaceAddress> nics = lanAddresses();
             for (InterfaceAddress ia : nics) {
                 try (DatagramSocket sock = new DatagramSocket(0, ia.getAddress())) {
+                    socketBinder.accept(sock);
                     sock.setBroadcast(true);
                     InetAddress bcast = ia.getBroadcast();
                     if (bcast != null) {
@@ -79,6 +87,7 @@ public final class Nearby {
             }
             if (directHosts != null && !directHosts.isEmpty()) {
                 try (DatagramSocket sock = new DatagramSocket()) {
+                    socketBinder.accept(sock);
                     for (String host : directHosts) {
                         try {
                             InetAddress ip = Lan.address(host);
@@ -105,6 +114,7 @@ public final class Nearby {
             this.socket = new MulticastSocket(null);
             this.socket.setReuseAddress(true);
             this.socket.bind(new InetSocketAddress(InetAddress.getByName("0.0.0.0"), PORT));
+            socketBinder.accept(this.socket);
             this.socket.setSoTimeout(500);
             try {
                 InetAddress group = InetAddress.getByName(MULTICAST_GROUP);
@@ -144,17 +154,22 @@ public final class Nearby {
                     Peer peer = parse(src.getHostAddress(), raw);
                     if (peer == null || peer.fingerprint().equals(selfFingerprint)) continue;
                     onPeer.accept(peer);
-                    // Unicast reply to incoming probes so return traffic bypasses broadcast/multicast filters.
+                    // Unicast reply + subnet broadcast reply so return traffic works even under VPN or multicast filters.
                     if (advertise && isProbe(raw)) {
                         byte[] reply = (PREFIX + selfFingerprint + " " + selfLabel).getBytes(StandardCharsets.UTF_8);
-                        try {
-                            socket.send(new DatagramPacket(reply, reply.length, src, PORT));
+                        try (DatagramSocket outSock = new DatagramSocket()) {
+                            socketBinder.accept(outSock);
+                            outSock.setBroadcast(true);
+                            try { outSock.send(new DatagramPacket(reply, reply.length, src, PORT)); } catch (IOException ignored) {}
+                            if (packet.getPort() != PORT && packet.getPort() > 0) {
+                                try { outSock.send(new DatagramPacket(reply, reply.length, src, packet.getPort())); } catch (IOException ignored) {}
+                            }
+                            for (InterfaceAddress ia : lanAddresses()) {
+                                if (ia.getBroadcast() != null) {
+                                    try { outSock.send(new DatagramPacket(reply, reply.length, ia.getBroadcast(), PORT)); } catch (IOException ignored) {}
+                                }
+                            }
                         } catch (IOException ignored) {}
-                        if (packet.getPort() != PORT && packet.getPort() > 0) {
-                            try {
-                                socket.send(new DatagramPacket(reply, reply.length, src, packet.getPort()));
-                            } catch (IOException ignored) {}
-                        }
                     }
                 } catch (IOException ignored) {}
             }
