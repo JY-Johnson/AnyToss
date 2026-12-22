@@ -306,14 +306,17 @@ function dialog(animate=false){
 function applyTheme(){
  const app=$('.app')
  if(!app){draw();return}
+ window.LiquidGlass?.capture()
  const dark=scheme===2||(scheme===0&&(systemDark??sysDark.matches))
  if(dark!==lastTheme){lastTheme=dark;send('appearance',{dark})}
  skins.forEach((s,i)=>app.classList.toggle(s,i===skin))
  app.classList.toggle('night',dark)
  document.querySelectorAll('[data-go^="skin:"]').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.go.split(':')[1])===skin)))
  document.querySelectorAll('[data-go^="mode:"]').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.go.split(':')[1])===scheme)))
+ window.LiquidGlass?.sync()
 }
 function draw(reset=false){
+ window.LiquidGlass?.capture()
  const focused=document.activeElement,focus=focused?.dataset?.go,oldScroll=reset?0:$('.main')?.scrollTop||0
  const scrollSheet=$('.sheet-body')?.scrollTop||0
  const edit=focused?.matches('.sheet input:not([type=checkbox]),.sheet textarea')?[focused.id,focused.selectionStart,focused.selectionEnd]:null
@@ -332,7 +335,7 @@ function draw(reset=false){
   '<button type="button" class="win-btn win-close" data-go="winClose" title="关闭" aria-label="关闭"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.6 2.6l6.8 6.8M9.4 2.6l-6.8 6.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg></button>'+
   '</div>':'')+
  '</div></header>'+
- '<div class="frame" '+(modal?'inert':'')+'><nav aria-label="应用导航">'+names.map((name,i)=>(i===4?'<div class="spacer"></div>':'')+btn('page:'+i,ico(symbols[i],20)+name,'nav',{pressed:page===i||(i===1&&page===5)})).join('')+
+ '<div class="frame" '+(modal?'inert':'')+'><nav aria-label="应用导航">'+names.map((name,i)=>(i===4?'<div class="spacer"></div>':'')+btn('page:'+i,'<span class="nav-ico">'+ico(symbols[i],20)+'</span><span class="nav-lbl">'+name+'</span>','nav',{pressed:page===i||(i===1&&page===5)})).join('')+
  '<div class="local"><strong>'+esc(localName||'本机')+'</strong><span class="small">'+ico('shield',14)+'端到端加密</span></div></nav>'+
  '<div class="main"><div class="content">'+content()+'</div></div></div>'+dialog(animateModal)+'<div role="status" class="msg">'+esc(notice)+'</div></div>'
  if(window.AnyTossI18n)window.AnyTossI18n.apply($('#stage'))
@@ -346,6 +349,7 @@ function draw(reset=false){
  }
  updateMeter()
  countdown()
+ window.LiquidGlass?.sync()
 }
 function countdown(){
  const el=$('#countdown')
