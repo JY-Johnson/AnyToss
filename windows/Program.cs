@@ -51,6 +51,7 @@ sealed partial class TossWindow : Form {
     readonly WebView2 view = new() { Dock=DockStyle.Fill };
     readonly NotifyIcon tray = new();
     readonly Process engine = new();
+    readonly object engineWriteLock = new();
     LiveBridge? liveBridge;
     string[] selected = [];
     string? selectedFolder;
@@ -276,7 +277,12 @@ sealed partial class TossWindow : Form {
         if(closing||!IsHandleCreated)return;
         try { BeginInvoke(()=>{if(!closing)action();}); } catch(InvalidOperationException) {}
     }
-    void Write(object msg) => engine.StandardInput.WriteLine(JsonSerializer.Serialize(msg));
+    void Write(object msg) {
+        lock (engineWriteLock) {
+            if (!closing && started && !engine.HasExited)
+                engine.StandardInput.WriteLine(JsonSerializer.Serialize(msg));
+        }
+    }
     void Emit(object msg) => view.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(msg));
     void Choose(string[] paths){
         if(running||installing)return;

@@ -69,40 +69,44 @@ public final class RemoteAccessService extends AccessibilityService {
     public static void execute(Context context, JsonObject cmd, Consumer<JsonObject> reply) {
         String id = str(cmd, "id");
         String action = str(cmd, "action");
-        if ("listApps".equals(action)) {
-            WORKER.execute(() -> reply.accept(listApps(context, id)));
-            return;
-        }
-        if ("launchApp".equals(action)) {
-            WORKER.execute(() -> reply.accept(launchApp(context, id, str(cmd, "package"), str(cmd, "query"))));
-            return;
-        }
-        RemoteAccessService svc = instance;
-        if (svc == null) {
-            reply.accept(err(id, action, "手机尚未开启随传无障碍服务，请在手机「设置 → Android 存储与通知 → 无障碍控机与自动化」开启"));
-            return;
-        }
-        switch (action) {
-            case "status" -> {
-                DisplayMetrics dm = svc.getResources().getDisplayMetrics();
-                JsonObject data = new JsonObject();
-                data.addProperty("accessibility", true);
-                data.addProperty("sdk", Build.VERSION.SDK_INT);
-                data.addProperty("screenW", dm.widthPixels);
-                data.addProperty("screenH", dm.heightPixels);
-                AccessibilityNodeInfo root = svc.getRootInActiveWindow();
-                data.addProperty("package", root != null && root.getPackageName() != null ? root.getPackageName().toString() : "");
-                reply.accept(ok(id, action, data));
+        try {
+            if ("listApps".equals(action)) {
+                WORKER.execute(() -> reply.accept(listApps(context, id)));
+                return;
             }
-            case "uiTree" -> WORKER.execute(() -> reply.accept(svc.dumpUiTree(id)));
-            case "screenshot" -> svc.captureScreenshot(id, cmd, reply);
-            case "tap" -> svc.performTap(id, action, cmd, 65, reply);
-            case "longPress" -> svc.performTap(id, action, cmd, Math.max(400, Math.min(2500, numInt(cmd, "ms", 650))), reply);
-            case "swipe" -> svc.performSwipe(id, cmd, reply);
-            case "tapNode" -> WORKER.execute(() -> svc.performTapNode(id, cmd, reply));
-            case "setText" -> WORKER.execute(() -> reply.accept(svc.performSetText(id, cmd)));
-            case "global" -> reply.accept(svc.performGlobal(id, str(cmd, "key")));
-            default -> reply.accept(err(id, action, "未知控机指令：" + action));
+            if ("launchApp".equals(action)) {
+                WORKER.execute(() -> reply.accept(launchApp(context, id, str(cmd, "package"), str(cmd, "query"))));
+                return;
+            }
+            RemoteAccessService svc = instance;
+            if (svc == null) {
+                reply.accept(err(id, action, "手机尚未开启随传无障碍服务，请在手机「设置 → Android 存储与通知 → 无障碍控机与自动化」开启"));
+                return;
+            }
+            switch (action) {
+                case "status" -> {
+                    DisplayMetrics dm = svc.getResources().getDisplayMetrics();
+                    JsonObject data = new JsonObject();
+                    data.addProperty("accessibility", true);
+                    data.addProperty("sdk", Build.VERSION.SDK_INT);
+                    data.addProperty("screenW", dm.widthPixels);
+                    data.addProperty("screenH", dm.heightPixels);
+                    AccessibilityNodeInfo root = svc.getRootInActiveWindow();
+                    data.addProperty("package", root != null && root.getPackageName() != null ? root.getPackageName().toString() : "");
+                    reply.accept(ok(id, action, data));
+                }
+                case "uiTree" -> WORKER.execute(() -> reply.accept(svc.dumpUiTree(id)));
+                case "screenshot" -> svc.captureScreenshot(id, cmd, reply);
+                case "tap" -> svc.performTap(id, action, cmd, 65, reply);
+                case "longPress" -> svc.performTap(id, action, cmd, Math.max(400, Math.min(2500, numInt(cmd, "ms", 650))), reply);
+                case "swipe" -> svc.performSwipe(id, cmd, reply);
+                case "tapNode" -> WORKER.execute(() -> svc.performTapNode(id, cmd, reply));
+                case "setText" -> WORKER.execute(() -> reply.accept(svc.performSetText(id, cmd)));
+                case "global" -> reply.accept(svc.performGlobal(id, str(cmd, "key")));
+                default -> reply.accept(err(id, action, "未知控机指令：" + action));
+            }
+        } catch (Throwable t) {
+            reply.accept(err(id, action, "参数或执行无效：" + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage())));
         }
     }
 
@@ -236,12 +240,13 @@ public final class RemoteAccessService extends AccessibilityService {
 
     private void performTap(String id, String action, JsonObject cmd, int durationMs, Consumer<JsonObject> reply) {
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        if (!cmd.has("x") || !cmd.has("y")) {
-            reply.accept(err(id, action, "缺少坐标 x / y"));
+        Double vx = numDouble(cmd, "x"), vy = numDouble(cmd, "y");
+        if (vx == null || vy == null) {
+            reply.accept(err(id, action, "坐标参数 x / y 必须是有效数字"));
             return;
         }
-        float x = resolveCoord(cmd.get("x").getAsDouble(), dm.widthPixels);
-        float y = resolveCoord(cmd.get("y").getAsDouble(), dm.heightPixels);
+        float x = resolveCoord(vx, dm.widthPixels);
+        float y = resolveCoord(vy, dm.heightPixels);
         Path p = new Path();
         p.moveTo(x, y);
         GestureDescription g = new GestureDescription.Builder()
@@ -251,14 +256,16 @@ public final class RemoteAccessService extends AccessibilityService {
 
     private void performSwipe(String id, JsonObject cmd, Consumer<JsonObject> reply) {
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        if (!cmd.has("x1") || !cmd.has("y1") || !cmd.has("x2") || !cmd.has("y2")) {
-            reply.accept(err(id, "swipe", "缺少滑动坐标 x1/y1/x2/y2"));
+        Double vx1 = numDouble(cmd, "x1"), vy1 = numDouble(cmd, "y1");
+        Double vx2 = numDouble(cmd, "x2"), vy2 = numDouble(cmd, "y2");
+        if (vx1 == null || vy1 == null || vx2 == null || vy2 == null) {
+            reply.accept(err(id, "swipe", "滑动参数 x1/y1/x2/y2 必须是有效数字"));
             return;
         }
-        float x1 = resolveCoord(cmd.get("x1").getAsDouble(), dm.widthPixels);
-        float y1 = resolveCoord(cmd.get("y1").getAsDouble(), dm.heightPixels);
-        float x2 = resolveCoord(cmd.get("x2").getAsDouble(), dm.widthPixels);
-        float y2 = resolveCoord(cmd.get("y2").getAsDouble(), dm.heightPixels);
+        float x1 = resolveCoord(vx1, dm.widthPixels);
+        float y1 = resolveCoord(vy1, dm.heightPixels);
+        float x2 = resolveCoord(vx2, dm.widthPixels);
+        float y2 = resolveCoord(vy2, dm.heightPixels);
         int ms = Math.max(80, Math.min(2000, numInt(cmd, "ms", 260)));
         Path p = new Path();
         p.moveTo(x1, y1);
@@ -270,8 +277,8 @@ public final class RemoteAccessService extends AccessibilityService {
 
     private void performTapNode(String id, JsonObject cmd, Consumer<JsonObject> reply) {
         Rect target = null;
-        if (cmd.has("index") && !cmd.get("index").isJsonNull()) {
-            int idx = cmd.get("index").getAsInt();
+        Integer idx = numIntOpt(cmd, "index");
+        if (idx != null) {
             List<Rect> snap = lastBounds;
             if (idx >= 0 && idx < snap.size()) target = snap.get(idx);
         }
@@ -434,11 +441,24 @@ public final class RemoteAccessService extends AccessibilityService {
     }
 
     private static String str(JsonObject o, String k) {
-        return o != null && o.has(k) && !o.get(k).isJsonNull() ? o.get(k).getAsString() : "";
+        if (o == null || !o.has(k) || !o.get(k).isJsonPrimitive()) return "";
+        return o.get(k).getAsString();
+    }
+
+    private static Double numDouble(JsonObject o, String k) {
+        if (o == null || !o.has(k) || !o.get(k).isJsonPrimitive() || !o.get(k).getAsJsonPrimitive().isNumber()) return null;
+        double v = o.get(k).getAsDouble();
+        return Double.isFinite(v) ? v : null;
+    }
+
+    private static Integer numIntOpt(JsonObject o, String k) {
+        Double v = numDouble(o, k);
+        return v == null ? null : (int) Math.round(v);
     }
 
     private static int numInt(JsonObject o, String k, int def) {
-        return o != null && o.has(k) && !o.get(k).isJsonNull() ? o.get(k).getAsInt() : def;
+        Integer v = numIntOpt(o, k);
+        return v == null ? def : v;
     }
 
     private static String trimLen(String s, int max) {

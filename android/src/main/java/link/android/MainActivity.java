@@ -159,8 +159,10 @@ public final class MainActivity extends Activity {
             NotificationShare.handleRemoteAction(this,key,action,reply);
         }
         if(kind.equals("idle")){
-            TransferService.end(this,client);
-            ongoing=false;
+            if(!liveActive){
+                TransferService.end(this,client);
+                ongoing=false;
+            }
             busy=false;
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
