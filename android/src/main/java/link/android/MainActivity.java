@@ -145,6 +145,11 @@ public final class MainActivity extends Activity {
         if(kind.equals("livePhoneCmd")&&event.has("data")){
             RemoteAccessService.execute(this,event.getAsJsonObject("data"),res->client.sendLive(res));
         }
+        if(kind.equals("liveOpenGuide")){
+            String focus=event.has("focus")&&!event.get("focus").isJsonNull()?event.get("focus").getAsString():"";
+            options.publishState(true,focus);
+            return;
+        }
         if(kind.equals("liveClipboard")&&event.has("text")){
             String text=event.get("text").getAsString();
             if(foreground&&hasWindowFocus()&&!text.isEmpty()&&text.length()<=65536){
@@ -168,7 +173,7 @@ public final class MainActivity extends Activity {
         }
         if(ongoing){
             switch(kind){
-                case "offer","pairOffer","collabOffer" -> TransferService.update(client,"有新请求，点此返回确认");
+                case "offer","pairOffer","collabOffer","liveCapOffer" -> TransferService.update(client,"有新请求，点此返回确认");
                 case "ready" -> TransferService.update(client,"正在等待设备连接");
                 case "status","item" -> TransferService.update(client,"正在处理传输任务");
             }
@@ -195,6 +200,7 @@ public final class MainActivity extends Activity {
                 ready=true;
                 systemTheme(getResources().getConfiguration());
                 client.init();
+                options.publishState(false,"");
                 for(String event:beforeReady)emit(event);
                 beforeReady.clear();
                 if(shared!=null){acceptShare(shared);shared=null;}
@@ -217,7 +223,45 @@ public final class MainActivity extends Activity {
             }
             case "clear" -> { if(!busy){files.clear();folder=null;publishFiles();} }
             case "inbox" -> {if(!busy)showInbox();}
-            case "androidOptions" -> {if(!busy&&foreground)options.show();}
+            case "androidExportFile" -> {
+                if(!busy&&m.has("name")){
+                    String name=m.get("name").getAsString();
+                    if(!name.isEmpty()&&!name.contains("/")&&!name.contains("\\")&&!name.startsWith(".")){
+                        Path file=inbox.resolve(name);
+                        if(Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS)){
+                            exporting=file;
+                            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                                    .addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
+                                    .putExtra(Intent.EXTRA_LOCAL_ONLY,true).putExtra(Intent.EXTRA_TITLE,name),EXPORT);
+                        }
+                    }
+                }
+            }
+            case "androidOptions" -> {if(foreground)options.publishState(true,m.has("focus")?m.get("focus").getAsString():"");}
+            case "androidState" -> options.publishState(false,"");
+            case "androidOpenAccessibility" -> options.openAccessibility();
+            case "androidOpenAppDetails" -> options.openAppDetails();
+            case "androidOpenNotifAccess" -> options.openNotifAccess();
+            case "androidOpenInstallPerm" -> options.openInstallPerm();
+            case "androidRequestPostNotif" -> {
+                if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                        !=android.content.pm.PackageManager.PERMISSION_GRANTED){
+                    requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},92);
+                }else{
+                    options.publishState(false,"");
+                    client.event("notice","text","通知权限已开启");
+                }
+            }
+            case "androidPickDir" -> {if(!busy)options.pickFolder("share".equals(m.has("field")?m.get("field").getAsString():""));}
+            case "androidClearDir" -> {if(!busy)options.clearFolder("share".equals(m.has("field")?m.get("field").getAsString():""));}
+            case "androidNotifApps" -> options.listNotifApps();
+            case "androidSaveNotifApps" -> {
+                Set<String> pkgs=new HashSet<>();
+                if(m.has("apps")&&m.get("apps").isJsonArray())
+                    for(JsonElement el:m.getAsJsonArray("apps"))if(el.isJsonPrimitive())pkgs.add(el.getAsString());
+                options.saveNotifApps(pkgs);
+            }
+            case "androidNotifMessages" -> options.listNotifMessages();
             case "clipboardRead" -> {
                 if(!foreground||!hasWindowFocus())return;
                 ClipData clip=getSystemService(ClipboardManager.class).getPrimaryClip();
@@ -291,13 +335,7 @@ public final class MainActivity extends Activity {
             if(isDestroyed()||!foreground||busy||!files.isEmpty()||folder!=null)return;
             try{
                 if(!pm.canRequestPackageInstalls()){
-                    new AlertDialog.Builder(this).setTitle("允许安装随传更新")
-                        .setMessage("请在系统设置中允许随传安装应用，然后返回并再次点「安装更新」。")
-                        .setNegativeButton("取消",null).setPositiveButton("打开设置",(d,i)->{
-                            try{startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                Uri.parse("package:"+getPackageName())));}
-                            catch(ActivityNotFoundException e){client.event("notice","text","请在系统设置中检查安装权限");}
-                        }).show();
+                    client.event("androidInstallPerm");
                     return;
                 }
                 Uri uri=androidx.core.content.FileProvider.getUriForFile(this,getPackageName()+".capture",apk.toFile());
@@ -502,15 +540,15 @@ public final class MainActivity extends Activity {
         File[] list=inbox.toFile().listFiles(f->f.isFile()&&!f.getName().startsWith("."));
         if(list==null||list.length==0){client.event("notice","text","收件箱为空");return;}
         Arrays.sort(list,Comparator.comparingLong(File::lastModified).reversed());
-        String[] names=new String[list.length];
-        for(int i=0;i<names.length;i++)names[i]=list[i].getName();
-        new AlertDialog.Builder(this).setTitle("选择要导出的文件")
-                .setItems(names,(d,i)->{
-                    exporting=list[i].toPath();
-                    startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
-                            .addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
-                            .putExtra(Intent.EXTRA_LOCAL_ONLY,true).putExtra(Intent.EXTRA_TITLE,names[i]),EXPORT);
-                }).show();
+        JsonArray arr=new JsonArray();
+        for(File f:list){
+            JsonObject o=new JsonObject();
+            o.addProperty("name",f.getName());
+            o.addProperty("size",f.length());
+            arr.add(o);
+            if(arr.size()>=200)break;
+        }
+        client.event("androidInbox","files",arr);
     }
 
     @Override public void onBackPressed(){
@@ -528,7 +566,12 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){
         super.onRequestPermissionsResult(code,permissions,grants);
-        if(code==91)client.event("background","enabled",grants.length>0&&grants[0]==android.content.pm.PackageManager.PERMISSION_GRANTED&&TransferService.available(this));
+        boolean ok=grants.length>0&&grants[0]==android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if(code==91)client.event("background","enabled",ok&&TransferService.available(this));
+        if(code==91||code==92){
+            options.publishState(false,"");
+            if(code==92)client.event("notice","text",ok?"已开启通知权限":"通知权限未允许，可在系统设置中开启");
+        }
     }
     private void registerWifiBinding(){
         try{
@@ -578,11 +621,14 @@ public final class MainActivity extends Activity {
     @Override protected void onStart(){
         super.onStart();
         foreground=true;
-        if(ready&&presenceWanted){
-            acquireMulticast();
-            client.enablePresence(true,presenceAdvertise);
+        if(ready){
+            options.publishState(false,"");
+            if(presenceWanted){
+                acquireMulticast();
+                client.enablePresence(true,presenceAdvertise);
+            }
+            if(liveActive)sendBatteryStatus();
         }
-        if(ready&&liveActive)sendBatteryStatus();
     }
     private void systemTheme(Configuration config){
         client.event("systemTheme","dark",(config.uiMode&Configuration.UI_MODE_NIGHT_MASK)==Configuration.UI_MODE_NIGHT_YES);

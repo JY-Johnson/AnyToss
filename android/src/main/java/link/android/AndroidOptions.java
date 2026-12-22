@@ -1,10 +1,13 @@
 package link.android;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.*;
+import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
 import android.provider.DocumentsContract;
+import android.provider.Settings;
+import com.google.gson.JsonObject;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
@@ -60,61 +63,84 @@ final class AndroidOptions {
         return path.substring(path.lastIndexOf('/')+1);
     }
 
-    void show(){
-        new AlertDialog.Builder(host).setTitle("存储、通知与自动化")
-                .setItems(new String[]{"收件自动导出 · "+display(EXPORT),"只读共享目录 · "+display(SHARE),
-                        "无障碍控机与自动化 · "+(RemoteAccessService.isRunning()?"已开启":"未开启"),
-                        "选择通知发送","通知应用与权限"},(d,i)->{
-                    switch(i){
-                        case 0 -> folderDialog(EXPORT);
-                        case 1 -> folderDialog(SHARE);
-                        case 2 -> accessibilityDialog();
-                        case 3 -> NotificationShare.choose(host,client,prefs);
-                        case 4 -> NotificationShare.settings(host,client,prefs);
-                    }
-                }).setNegativeButton("关闭",null).show();
+    JsonObject statusJson(){
+        JsonObject o=new JsonObject();
+        boolean postNotif=Build.VERSION.SDK_INT<33
+                ||host.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==PackageManager.PERMISSION_GRANTED;
+        boolean installPkg=true;
+        if(Build.VERSION.SDK_INT>=26){
+            try{installPkg=host.getPackageManager().canRequestPackageInstalls();}
+            catch(RuntimeException ignored){installPkg=false;}
+        }
+        o.addProperty("accessibility",RemoteAccessService.isRunning());
+        o.addProperty("notifAccess",NotificationShare.isConnected());
+        o.addProperty("postNotif",postNotif);
+        o.addProperty("installPackages",installPkg);
+        o.addProperty("exportDir",display(EXPORT));
+        o.addProperty("exportCustom",directory(EXPORT)!=null);
+        o.addProperty("shareDir",display(SHARE));
+        o.addProperty("shareCustom",directory(SHARE)!=null);
+        o.addProperty("allowedNotifCount",NotificationShare.allowedCount(prefs));
+        o.addProperty("sdk",Build.VERSION.SDK_INT);
+        return o;
     }
 
-    private void accessibilityDialog(){
-        new AlertDialog.Builder(host).setTitle("无障碍控机与 Agent 自动化")
-                .setMessage("当前状态："+(RemoteAccessService.isRunning()?"已开启":"未开启")
-                        +"\n\n开启后，无需 USB 调试或无线调试，已授权的电脑与 Agent 即可通过加密互联通道读取界面树、截屏、点击滑动与输入中文。\n\n"
-                        +"提示：Android 13+ 首次开启侧载应用的无障碍服务，请先点「应用详情」→ 右上角菜单 →「允许受限设置」，再前往无障碍设置打开「AnyToss · 随传」。")
-                .setNegativeButton("关闭",null)
-                .setNeutralButton("应用详情",(d,i)->{
-                    try{host.startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.parse("package:"+host.getPackageName())));}
-                    catch(RuntimeException e){notice("无法打开应用详情");}
-                })
-                .setPositiveButton("前往无障碍设置",(d,i)->{
-                    try{host.startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));}
-                    catch(RuntimeException e){notice("无法打开系统无障碍设置");}
-                }).show();
+    void publishState(boolean open,String focus){
+        client.event("androidState","data",statusJson(),"open",open,"focus",focus==null?"":focus);
     }
 
-    private void folderDialog(int purpose){
+    void openAccessibility(){
+        try{host.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));}
+        catch(RuntimeException e){notice("无法打开系统无障碍设置");}
+    }
+
+    void openAppDetails(){
+        try{host.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:"+host.getPackageName())));}
+        catch(RuntimeException e){notice("无法打开应用详情");}
+    }
+
+    void openNotifAccess(){
+        try{host.startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));}
+        catch(RuntimeException e){notice("请在系统设置中管理「通知使用权」");}
+    }
+
+    void openInstallPerm(){
+        try{host.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:"+host.getPackageName())));}
+        catch(RuntimeException e){notice("请在系统设置中检查安装未知应用权限");}
+    }
+
+    void pickFolder(boolean share){
+        int purpose=share?SHARE:EXPORT;
         Uri current=directory(purpose);
-        boolean share=purpose==SHARE;
-        AlertDialog.Builder dialog=new AlertDialog.Builder(host)
-                .setTitle(share?"只读共享目录":"收件自动导出")
-                .setMessage((share?"对方请求浏览或取件时需经你确认。请单独选择存放共享文件的目录。":
-                        "每次接收成功后，另存一份到指定的本地目录。收件箱原件会保留，注意剩余空间。")
-                        +(current==null?"":"\n\n当前目录  "+DocumentsContract.getTreeDocumentId(current)))
-                .setNegativeButton("取消",null)
-                .setPositiveButton("选择目录",(d,i)->{
-                    try{
-                        Intent picker=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-                                .putExtra(Intent.EXTRA_LOCAL_ONLY,true)
-                                .addFlags(READ|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION|(share?0:WRITE));
-                        if(current!=null)picker.putExtra(DocumentsContract.EXTRA_INITIAL_URI,document(current));
-                        host.startActivityForResult(picker,purpose);
-                    }catch(RuntimeException e){notice("无法打开系统文件选择器");}
-                });
-        if(current!=null)dialog.setNeutralButton("关闭并撤销",(d,i)->{
-            replace(purpose,null);
-            notice(share?"已关闭目录共享":"已关闭自动导出");
-        });
-        dialog.show();
+        try{
+            Intent picker=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                    .putExtra(Intent.EXTRA_LOCAL_ONLY,true)
+                    .addFlags(READ|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION|(share?0:WRITE));
+            if(current!=null)picker.putExtra(DocumentsContract.EXTRA_INITIAL_URI,document(current));
+            host.startActivityForResult(picker,purpose);
+        }catch(RuntimeException e){notice("无法打开系统文件选择器");}
+    }
+
+    void clearFolder(boolean share){
+        int purpose=share?SHARE:EXPORT;
+        replace(purpose,null);
+        notice(share?"已恢复默认共享随传收件箱":"已关闭收件自动导出");
+        publishState(false,"");
+    }
+
+    void listNotifApps(){
+        NotificationShare.publishApps(host,client,prefs);
+    }
+
+    void saveNotifApps(Set<String> pkgs){
+        NotificationShare.saveApps(client,prefs,pkgs);
+        publishState(false,"");
+    }
+
+    void listNotifMessages(){
+        NotificationShare.publishMessages(host,client,prefs);
     }
 
     boolean selected(int request,Intent result){
@@ -131,6 +157,7 @@ final class AndroidOptions {
             resolver.takePersistableUriPermission(next,flags);
             replace(request,next);
             notice((request==SHARE?"已设置只读共享目录 · ":"已开启收件自动导出 · ")+display(request));
+            publishState(false,"");
         }catch(RuntimeException e){notice("无法保留这项授权，请重新选择本地目录");}
         return true;
     }

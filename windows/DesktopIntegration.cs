@@ -158,25 +158,6 @@ sealed partial class TossWindow {
         };
     }
 
-    static Form Dialog(string title,int height){
-        var form=new Form{Text=title,StartPosition=FormStartPosition.CenterParent,MinimizeBox=false,
-            MaximizeBox=false,ShowInTaskbar=false,AutoScaleMode=AutoScaleMode.Dpi,AutoScaleDimensions=new SizeF(96,96),
-            ClientSize=new Size(580,height),FormBorderStyle=FormBorderStyle.FixedDialog,AutoScroll=true,
-            Font=new Font("Microsoft YaHei UI",9.5F)};
-        return form;
-    }
-    static Label Caption(Form form,string text,int y,int height=26){
-        var label=new Label{Text=text,Left=20,Top=y,Width=540,Height=height,UseMnemonic=false,AutoEllipsis=true};
-        form.Controls.Add(label);
-        return label;
-    }
-    static Button ButtonAt(Form form,string text,int x,int y,int width,Action click){
-        var button=new Button{Text=text,Left=x,Top=y,Width=width,Height=34,UseVisualStyleBackColor=true};
-        button.Click+=(_,_)=>{try{click();}catch(Exception e){MessageBox.Show(form,e.Message,"AnyToss");}};
-        form.Controls.Add(button);
-        return button;
-    }
-
     static bool HasFirewallRule(){
         try{
             using var p=Process.Start(new ProcessStartInfo("netsh","advfirewall firewall show rule name=\"AnyToss LAN TCP\""){
@@ -204,63 +185,87 @@ sealed partial class TossWindow {
             p?.WaitForExit(15000);
             bool ok=HasFirewallRule();
             Emit(new{kind="firewall",ok});
+            EmitWinSettings(false);
             Emit(new{kind="notice",text=ok?"已放行 Windows 防火墙局域网端口 43821 / 43822":"未完成防火墙放行，请确认管理员授权提示"});
         }catch(Exception){
             Emit(new{kind="notice",text="已取消防火墙放行"});
         }
     }
 
-    void Settings(){
+    void EmitWinSettings(bool open){
         if(!ready||installing)return;
-        using var form=Dialog("随传 · Windows 设置",554);
+        string fallback=isolated?Path.Combine(data,"Inbox"):DefaultInbox;
+        Emit(new{
+            kind="winSettings",
+            open,
+            inbox=prefs.Inbox??"",
+            defaultInbox=fallback,
+            shared=prefs.Shared??"",
+            adb=prefs.Adb??"",
+            scrcpy=prefs.Scrcpy??"",
+            auto=!isolated&&ShellSetup.Auto,
+            menu=!isolated&&ShellSetup.Menu,
+            firewallOk=!Checking&&HasFirewallRule(),
+            isolated
+        });
+    }
+
+    void PickWinSetting(string field){
+        if(!ready||installing)return;
         string? receive=prefs.Inbox,share=prefs.Shared,adb=prefs.Adb,scrcpy=prefs.Scrcpy;
         string fallback=isolated?Path.Combine(data,"Inbox"):DefaultInbox;
-        void PathField(int y,string title,string? current,string empty,string? tool,Action<string?> set){
-            Caption(form,title,y);
-            var path=new TextBox{ReadOnly=true,Left=20,Top=y+29,Width=348,Text=current??empty};
-            form.Controls.Add(path);
-            ButtonAt(form,"选择…",376,y+25,86,()=>{
-                if(tool==null){
-                    using var picker=new FolderBrowserDialog{Description=title,UseDescriptionForTitle=true,SelectedPath=path.Text};
-                    if(picker.ShowDialog(form)==DialogResult.OK){
-                        string chosen=picker.SelectedPath;
-                        if(chosen==Path.GetPathRoot(chosen)||chosen.StartsWith('\\'))throw new IOException("请选择本机子目录");
-                        path.Text=chosen;set(chosen);
-                    }
-                }else{
-                    using var picker=new OpenFileDialog{Title="选择可信来源的 "+tool,Filter=tool+"|"+tool};
-                    if(picker.ShowDialog(form)==DialogResult.OK){
-                        if(!AndroidTools.ValidTool(picker.FileName,tool))throw new IOException("请选择本机的 "+tool);
-                        path.Text=picker.FileName;set(path.Text);
-                    }
-                }
-            });
-            ButtonAt(form,"重置",470,y+25,88,()=>{path.Text=empty;set(null);});
+        if(field is "inbox" or "shared"){
+            string desc=field=="inbox"?"选择随传接收目录":"选择远程只读/协同共享目录（请勿包含私密文件）";
+            string initial=field=="inbox"?(receive??fallback):(share??inbox);
+            using var picker=new FolderBrowserDialog{Description=desc,UseDescriptionForTitle=true,SelectedPath=initial};
+            if(picker.ShowDialog(this)!=DialogResult.OK)return;
+            string chosen=picker.SelectedPath;
+            if(chosen==Path.GetPathRoot(chosen)||chosen.StartsWith('\\'))throw new IOException("请选择本机子目录");
+            if(field=="inbox")receive=chosen;
+            else share=chosen;
+        }else if(field is "adb" or "scrcpy"){
+            string tool=field=="adb"?"adb.exe":"scrcpy.exe";
+            using var picker=new OpenFileDialog{Title="选择可信来源的 "+tool,Filter=tool+"|"+tool};
+            if(picker.ShowDialog(this)!=DialogResult.OK)return;
+            if(!AndroidTools.ValidTool(picker.FileName,tool))throw new IOException("请选择本机的 "+tool);
+            if(field=="adb")adb=picker.FileName;
+            else scrcpy=picker.FileName;
+        }else return;
+        SaveWinPrefs(new DesktopPrefs(receive,share,adb,scrcpy),field=="inbox");
+    }
+
+    void ResetWinSetting(string field){
+        if(!ready||installing)return;
+        var next=field switch{
+            "inbox"=>prefs with{Inbox=null},
+            "shared"=>prefs with{Shared=null},
+            "adb"=>prefs with{Adb=null},
+            "scrcpy"=>prefs with{Scrcpy=null},
+            _=>prefs
+        };
+        SaveWinPrefs(next,field=="inbox");
+    }
+
+    void SaveWinPrefs(DesktopPrefs next,bool inboxChanged){
+        bool shareChanged=next.Shared!=prefs.Shared;
+        next.Save(data);
+        prefs=next;
+        if(shareChanged)Write(new{cmd="shareDirectory",path=string.IsNullOrWhiteSpace(next.Shared)?inbox:next.Shared});
+        EmitWinSettings(false);
+        string fallback=isolated?Path.Combine(data,"Inbox"):DefaultInbox;
+        Emit(new{kind="notice",text=inboxChanged&&(next.Inbox??fallback)!=inbox?"接收目录将在重启随传后生效":"Windows 设置已保存"});
+    }
+
+    void ToggleWinShell(bool? auto,bool? menu){
+        if(!ready||installing||isolated)return;
+        try{
+            ShellSetup.Apply(auto??ShellSetup.Auto,menu??ShellSetup.Menu);
+            EmitWinSettings(false);
+            Emit(new{kind="notice",text="系统集成设置已更新"});
+        }catch(Exception ex){
+            EmitWinSettings(false);
+            Emit(new{kind="notice",text=ex.Message});
         }
-        PathField(18,"接收目录 · 下次启动生效，已接收文件保留在原处",receive,fallback,null,x=>receive=x);
-        PathField(88,"远程共享目录 · 留空默认共享随传收件箱（对方访问需你确认或开启免确认授权）",share,"默认（随传收件箱）",null,x=>share=x);
-        PathField(158,"ADB · 仅在主动使用 Android 工具时运行",adb,"自动查找 adb.exe","adb.exe",x=>adb=x);
-        PathField(228,"投屏工具 · 请使用可信的 scrcpy 安装包",scrcpy,"自动查找 scrcpy.exe","scrcpy.exe",x=>scrcpy=x);
-        var auto=new CheckBox{Text="登录 Windows 后启动到托盘",AutoSize=true,Left=20,Top=307,Enabled=!isolated,Checked=!isolated&&ShellSetup.Auto};
-        var menu=new CheckBox{Text="资源管理器右键「通过随传发送」",AutoSize=true,Left=20,Top=341,Enabled=!isolated,Checked=!isolated&&ShellSetup.Menu};
-        form.Controls.AddRange([auto,menu]);
-        Caption(form,isolated?"隔离测试模式 · 不写入登录启动和右键菜单。":"只影响当前用户。Windows 11 可在「显示更多选项」中找到右键菜单。",382,48);
-        ButtonAt(form,"放行局域网防火墙…",20,438,168,FixFirewall);
-        ButtonAt(form,"配置本地 Agent…",196,438,156,ConfigureAgent);
-        form.CancelButton=ButtonAt(form,"取消",368,494,90,form.Close);
-        form.AcceptButton=ButtonAt(form,"保存",466,494,92,()=>{
-            if(share!=prefs.Shared&&share!=null&&MessageBox.Show(form,
-                "请确认该目录内没有私密文件。允许通过随传以只读方式共享以下目录？\n\n"+share,
-                "确认共享",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
-            var next=new DesktopPrefs(receive,share,adb,scrcpy);
-            if(!isolated)ShellSetup.Apply(auto.Checked,menu.Checked);
-            next.Save(data);
-            if(share!=prefs.Shared)Write(new{cmd="shareDirectory",path=string.IsNullOrWhiteSpace(share)?inbox:share});
-            prefs=next;
-            form.Close();
-            Emit(new{kind="notice",text=(receive??fallback)==inbox?"Windows 设置已保存":"接收目录将在重启随传后生效"});
-        });
-        form.ShowDialog(this);
     }
 
     void ConfigureAgent(){

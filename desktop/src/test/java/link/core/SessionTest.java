@@ -493,4 +493,79 @@ public class SessionTest {
         assertEquals("203.0.113.45",ep.ip());
         assertEquals(54321,ep.port());
     }
+
+    @Test public void liveOnDemandCapabilityPromptAndApproval() throws Exception {
+        pair();
+        right.enablePresence(true,false);
+        b.await("presence");
+
+        JsonObject connect=new JsonObject();
+        connect.addProperty("cmd","liveConnect");
+        connect.addProperty("host",HOST);
+        connect.addProperty("pin",bob.fingerprint());
+        left.handle(connect,List.of());
+        a.await("liveConnected");
+        b.await("liveConnected");
+        JsonObject initialCaps=a.await("livePeerCaps");
+        assertFalse(initialCaps.getAsJsonObject("capabilities").get("phoneControl").getAsBoolean());
+
+        // 1. Explicit capRequest triggers liveCapOffer on target.
+        JsonObject req=new JsonObject();
+        req.addProperty("cmd","liveSend");
+        JsonObject reqData=new JsonObject();
+        reqData.addProperty("type","capRequest");
+        reqData.addProperty("capability","phoneControl");
+        req.add("data",reqData);
+        left.handle(req,List.of());
+        JsonObject offer=b.await("liveCapOffer");
+        assertEquals("phoneControl",offer.get("capability").getAsString());
+        assertEquals(alice.fingerprint(),offer.get("pin").getAsString());
+
+        // 2. Denying sends liveDenied back without enabling capability.
+        JsonObject deny=new JsonObject();
+        deny.addProperty("cmd","answerCap");
+        deny.addProperty("pin",alice.fingerprint());
+        deny.addProperty("capability","phoneControl");
+        deny.addProperty("allow",false);
+        right.handle(deny,List.of());
+        JsonObject denied=a.await("liveDenied");
+        assertEquals("phoneControl",denied.get("capability").getAsString());
+
+        // 3. Attempting phoneCmd while denied also auto-prompts liveCapOffer on target.
+        JsonObject phoneCmd=new JsonObject();
+        phoneCmd.addProperty("cmd","liveSend");
+        JsonObject cmdData=new JsonObject();
+        cmdData.addProperty("type","phoneCmd");
+        cmdData.addProperty("id","req-1");
+        cmdData.addProperty("action","screenshot");
+        phoneCmd.add("data",cmdData);
+        left.handle(phoneCmd,List.of());
+        JsonObject errRes=a.await("livePhoneResult");
+        assertFalse(errRes.getAsJsonObject("data").get("ok").getAsBoolean());
+        JsonObject autoOffer=b.await("liveCapOffer");
+        assertEquals("phoneControl",autoOffer.get("capability").getAsString());
+
+        // 4. Approving unlocks immediately (pushes livePeerCaps + liveCapApproved) and next phoneCmd succeeds.
+        JsonObject approve=new JsonObject();
+        approve.addProperty("cmd","answerCap");
+        approve.addProperty("pin",alice.fingerprint());
+        approve.addProperty("capability","phoneControl");
+        approve.addProperty("allow",true);
+        right.handle(approve,List.of());
+        JsonObject updatedCaps=a.await("livePeerCaps");
+        assertTrue(updatedCaps.getAsJsonObject("capabilities").get("phoneControl").getAsBoolean());
+        JsonObject approvedEvt=a.await("liveCapApproved");
+        assertEquals("phoneControl",approvedEvt.get("capability").getAsString());
+
+        cmdData.addProperty("id","req-2");
+        left.handle(phoneCmd,List.of());
+        JsonObject delivered=b.await("livePhoneCmd");
+        assertEquals("req-2",delivered.getAsJsonObject("data").get("id").getAsString());
+
+        left.disconnectLive();
+        a.await("liveDisconnected");
+        b.await("liveDisconnected");
+        right.enablePresence(false,false);
+        b.await("presence");
+    }
 }

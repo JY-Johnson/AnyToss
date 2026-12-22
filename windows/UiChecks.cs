@@ -90,6 +90,21 @@ sealed partial class TossWindow {
             onHost({kind:'collabOffer',id:'cid',action:'list',entry:'',peer:'测试设备',fingerprint:'a'.repeat(64)})
             if(modal!=='offer'||!document.querySelector('.sheet').textContent.includes('共享目录请求'))return 'collab offer'
             onHost({kind:'dismiss'})
+            onHost({kind:'liveCapOffer',pin:'a'.repeat(64),peer:'华硕 PC',capability:'phoneControl',label:'免调试控机与 Agent 自动化'})
+            if(modal!=='capOffer'||!has('answerCap:allow')||!has('answerCap:deny'))return 'cap offer modal'
+            activate('close')
+            onHost({kind:'winSettings',open:true,inbox:'',defaultInbox:'C:\\Users\\Demo\\AnyToss\\Inbox',shared:'',adb:'',scrcpy:'',auto:true,menu:false,firewallOk:false,isolated:false})
+            if(modal!=='windowsSettings'||!has('fixFirewall')||!has('winPick:inbox'))return 'styled windows settings'
+            if(document.querySelector('.sheet').scrollWidth>document.querySelector('.sheet').clientWidth+2)return 'winSettings overflow'
+            activate('close')
+            onHost({kind:'adbState',open:true,busy:false,status:'未连接传输通道',message:'已发现 1 台设备',devices:[{serial:'192.168.31.152:33755',model:'SM F7210',state:'device'}]})
+            if(modal!=='androidDevices'||!has('adbList')||!has('adbMirror:ctrl'))return 'styled android devices'
+            if(document.querySelector('.sheet').scrollWidth>document.querySelector('.sheet').clientWidth+2)return 'androidDevices overflow'
+            activate('close')
+            onHost({kind:'androidState',open:true,focus:'accessibility',data:{accessibility:false,postNotif:false,notifAccess:true,installPackages:true,exportDir:'未开启',exportCustom:false,shareDir:'默认收件箱',shareCustom:false,allowedNotifCount:2,sdk:34}})
+            if(modal!=='androidOptions'||!has('androidOpenAccessibility')||!has('androidOpenAppDetails')||!has('androidRequestPostNotif'))return 'styled android guide'
+            if(document.querySelector('.sheet').scrollWidth>document.querySelector('.sheet').clientWidth+2)return 'androidOptions overflow'
+            activate('close')
             activate('lang')
             if(window.AnyTossI18n.get()!=='en'||document.documentElement.lang!=='en')return 'i18n en'
             activate('lang')
@@ -126,6 +141,13 @@ sealed partial class TossWindow {
         await Picture("nearby");
         await AssertJs("activate('skin:2');activate('page:1');return !!document.querySelector('.master')","master detail");
         await Picture("material");
+        await core.ExecuteScriptAsync("activate('skin:1');activate('mode:1');onHost({kind:'winSettings',open:true,inbox:'',defaultInbox:'C:\\\\Users\\\\Demo\\\\AnyToss\\\\Inbox',shared:'',adb:'',scrcpy:'',auto:true,menu:false,firewallOk:false,isolated:false})");
+        await Picture("win-settings-glass");
+        await core.ExecuteScriptAsync("activate('skin:2');activate('mode:1');onHost({kind:'adbState',open:true,busy:false,status:'未连接传输通道',message:'已发现 1 台设备',devices:[{serial:'192.168.31.152:33755',model:'SM F7210',state:'device'}]})");
+        await Picture("adb-devices-md");
+        await core.ExecuteScriptAsync("activate('skin:0');activate('mode:1');onHost({kind:'liveCapOffer',pin:'a'.repeat(64),peer:'华硕笔记本',capability:'phoneControl',label:'免调试控机与 Agent 自动化'})");
+        await Picture("cap-offer-swift");
+        await core.ExecuteScriptAsync("activate('close');activate('skin:2');activate('page:1')");
         MinimumSize=new Size(100,100);
         // Apply Android layout rules without opening any local file or sending data.
         await AssertJs("""
@@ -165,6 +187,12 @@ sealed partial class TossWindow {
                 page=0;activate('mode:1');activate('skin:0');return true
                 ""","responsive "+width);
             if(width==360||width==720)await Picture("screen-"+width);
+            if(width==360){
+                await core.ExecuteScriptAsync("activate('skin:1');activate('mode:1');onHost({kind:'androidState',open:true,focus:'accessibility',data:{accessibility:false,postNotif:false,notifAccess:true,installPackages:true,exportDir:'未开启',exportCustom:false,shareDir:'默认收件箱',shareCustom:false,allowedNotifCount:2,sdk:34}})");
+                await AssertJs("return modal==='androidOptions'&&document.querySelector('.sheet').scrollWidth<=document.querySelector('.sheet').clientWidth+2","android guide 360px fit");
+                await Picture("android-guide-360");
+                await core.ExecuteScriptAsync("activate('close');activate('skin:0')");
+            }
         }
         await AssertJs("""
             activate('manual')
