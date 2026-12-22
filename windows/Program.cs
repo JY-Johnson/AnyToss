@@ -215,7 +215,7 @@ sealed partial class TossWindow : Form {
                     if(!Checking&&IsHandleCreated)RemoteInput.AddClipboardFormatListener(Handle);
                     SendLocalBattery();
                 }
-                if(kind=="liveDisconnected"||kind=="idle"){
+                if(kind=="liveDisconnected"){
                     if(liveActive){
                         liveActive=false;
                         if(!Checking&&IsHandleCreated)RemoteInput.RemoveClipboardFormatListener(Handle);

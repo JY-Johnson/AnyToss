@@ -463,10 +463,12 @@ function collaborationEvent(m){
    return true
   case 'liveConnected':
    liveInfo={pin:m.pin,peer:m.peer,capabilities:m.capabilities||{}}
+   if(!working&&task&&String(task.text||'').includes('实时协同'))task=null
    notify('已连接实时互联 · '+m.peer)
    return true
   case 'liveDisconnected':
    liveInfo=null
+   if(!working&&task&&String(task.text||'').includes('实时协同'))task=null
    notify('实时协同已断开')
    return true
   case 'liveStatus':

@@ -31,6 +31,7 @@ button:disabled{
 svg{flex:none}
 .flex,.spread,.actions,.brand,.frow,.nav,.title,.item,.heading,.file,.sub{display:flex;align-items:center}
 .spread,.heading{justify-content:space-between;gap:12px}
+.spread>.small{flex:1;min-width:0}
 .tools{flex-wrap:wrap;margin:6px 0 14px;gap:8px}
 #stage{container-type:inline-size}
 
@@ -96,6 +97,7 @@ p{max-width:62ch}
 .app .outline{
  background:var(--card);border:1px solid var(--stroke-strong);
  padding:0 14px;min-height:var(--hit);font-weight:550;font-size:13px;
+ white-space:nowrap;flex-shrink:0;
  box-shadow:var(--inner-hi),var(--shadow-sm);
 }
 .app .outline:has(svg){padding-left:11px}
@@ -294,6 +296,7 @@ p{max-width:62ch}
 .sheet .file>div+div{padding-top:6px}
 .sheet .panel{background:var(--canvas);box-shadow:none;border-radius:12px;padding:12px 14px;margin:10px 0}
 .sheet .actions{margin:16px 0 0;justify-content:flex-end;gap:8px}
+.sheet .actions.tools{margin:8px 0 12px;justify-content:flex-start}
 .app .sheet .actions button{min-height:max(42px,var(--hit));padding-inline:14px}
 
 /* Forms, Inputs & Tactile Stretch-Spring Switches */
