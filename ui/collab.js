@@ -44,14 +44,14 @@ function extractUrl(text){
 function batteryBadge(pin){
  const st=peerStatuses[pin]
  if(!st)return ''
- const pct=st.battery>=0?(st.battery+'%'+(st.charging?' ⚡':'')):'在线'
- return '<span class="badge">在线 · '+esc(pct)+'</span>'
+ const pct=st.battery>=0?(st.battery+'%'+(st.charging?' · 充电中':'')):'在线'
+ return '<span class="badge"><i class="dot"></i>'+esc(pct)+'</span>'
 }
 
 function collaborationBar(){
  let html=''
  if(!mobile&&firewallOk===false){
-  html+=line('warn','Windows 防火墙尚未放行随传端口','点击一键放行 43821 / 43822 端口，以便手机自动发现并互联','fixFirewall')
+  html+=line('warn','Windows 防火墙尚未放行随传端口','点击一键放行 43821 / 43822 端口，让手机自动发现并互联','fixFirewall')
  }
  html+='<div class="actions tools">'
  html+=secondary('compose','发文字 / 剪贴板','doc',working)
@@ -61,21 +61,16 @@ function collaborationBar(){
   html+=secondary('shareBrowse','远程文件','folder',working)
   if(!liveInfo)html+=mainBtn('liveConnect','双端实时互联','wifi')
  }
- if(liveInfo){
-  html+=secondary('remotePad','遥控电脑','play')
-  html+=secondary('notifCenter','手机通知 ('+liveNotifications.length+')','history')
-  html+=batteryBadge(liveInfo.pin)
- }
  if(selected?.port)
   html+='<span class="badge">USB 通道 · '+esc(selected.label)+'</span>'
  if(presenceActive&&localIP&&localIP!=='127.0.0.1')
-  html+='<span class="badge"><i class="dot"></i> 本机已在线 · '+esc(localIP)+'</span>'
+  html+='<span class="badge"><i class="dot"></i>本机在线 · '+esc(localIP)+'</span>'
  html+='</div>'
  if(liveInfo){
   const st=peerStatuses[liveInfo.pin]
-  const batt=st&&st.battery>=0?(' · 电量 '+st.battery+'%'+(st.charging?'（充电中）':'')):''
-  html+='<div class="panel"><div class="spread"><div><strong>双端实时互联已连接 · '+esc(liveInfo.peer)+'</strong>'+
-   meta('已启用双向加密实时通道'+batt+' · 可同时收发文件、同步剪贴板、接收通知与遥控')+'</div><div class="actions">'+
+  const batt=st&&st.battery>=0?('电量 '+st.battery+'%'+(st.charging?' · 充电中':'')):'端到端加密通道'
+  html+='<div class="panel live-card"><div class="spread"><div><div class="live-title"><i class="dot"></i><span>已互联 · '+esc(liveInfo.peer)+'</span>'+batteryBadge(liveInfo.pin)+'</div>'+
+   meta(batt+' · 可同步剪贴板、通知、遥控与并行收发文件')+'</div><div class="actions">'+
    secondary('remotePad','触控板/键鼠','play')+secondary('notifCenter','通知 ('+liveNotifications.length+')','doc')+
    secondary('disconnectLive','断开互联','close')+'</div></div></div>'
  }
@@ -108,7 +103,7 @@ function groupEditor(){
   ['remoteFiles','允许免确认浏览并读写已共享目录']
  ]
  return '<div class="panel" style="margin:10px 0">'+
-  caps.map(([cap,label])=>'<label class="toggle"><input type="checkbox" class="capToggle" data-cap="'+cap+'" '+(entry[cap]?'checked':'')+'>'+label+'</label>').join('')+
+  caps.map(([cap,label])=>'<label class="toggle switch-row"><span>'+label+'</span><input type="checkbox" class="switch capToggle" data-cap="'+cap+'" '+(entry[cap]?'checked':'')+'></label>').join('')+
   '</div>'+
   '<label class="formline" for="devGroup">设备分组（仅本机分类）</label>'+
   '<input id="devGroup" maxlength="24" autocomplete="off" placeholder="例如：办公、测试机" value="'+esc(current)+'">'+
@@ -468,8 +463,7 @@ function collaborationEvent(m){
    return true
   case 'liveConnected':
    liveInfo={pin:m.pin,peer:m.peer,capabilities:m.capabilities||{}}
-   if(task)task.text='实时协同已连接 · '+m.peer
-   notify('实时协同已连接 · '+m.peer)
+   notify('已连接实时互联 · '+m.peer)
    return true
   case 'liveDisconnected':
    liveInfo=null

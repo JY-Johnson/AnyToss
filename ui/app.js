@@ -5,7 +5,7 @@ const host=window.chrome?.webview
 const sysDark=matchMedia('(prefers-color-scheme: dark)')
 const names=['传送','设备','任务','授权','设置']
 const symbols=['send','devices','history','shield','adjust']
-const skins=['swift','glass','md'], labels=['飞燕','通透玻璃','Material 3']
+const skins=['swift','glass','md'], labels=['飞燕','液态玻璃','Material 3']
 const modes=['跟随系统','浅色','深色']
 function load(key,defaultValue) {
  try{return JSON.parse(localStorage.getItem(key)??'null')??defaultValue}catch{return defaultValue}
@@ -57,6 +57,15 @@ function size(bytes){
  const unit=Math.min(3,Math.floor(Math.log2(bytes)/10))
  return (bytes/Math.pow(1024,unit)).toFixed(1)+' '+['B','KB','MB','GB'][unit]
 }
+function relativeTime(ts,fallback){
+ if(!ts)return fallback||''
+ const diff=Math.floor((Date.now()-ts)/1000)
+ if(diff<0||diff>604800)return fallback||new Date(ts).toLocaleString('zh-CN',{hour12:false})
+ if(diff<60)return '刚刚'
+ if(diff<3600)return Math.floor(diff/60)+' 分钟前'
+ if(diff<86400)return Math.floor(diff/3600)+' 小时前'
+ return Math.floor(diff/86400)+' 天前'
+}
 function btn(cmd,html,cls='',opts={}){
  const attr=(opts.pressed===undefined?'':' aria-pressed="'+opts.pressed+'"')+(opts.disabled?' disabled':'')+
  (opts.label?' title="'+esc(opts.label)+'" aria-label="'+esc(opts.label)+'"':'')
@@ -96,7 +105,7 @@ function candidates(){
 function shortcuts(){
  const items=candidates().slice(0,3)
  if(!items.length)return '<div class="panel intro">'+device(mobile?'华硕 PC':'vivo X Fold5')+
- '<div class="grow"><h3>正在自动发现附近设备</h3>'+meta('两端连同一 Wi-Fi 并打开随传即可自动发现，无需先点「开始接收」。')+'</div>'+
+ '<div class="grow"><h3>正在自动发现附近设备</h3>'+meta('两端连同一 Wi-Fi 并打开随传即可自动发现，无需先点「收文件」')+'</div>'+
  mainBtn('near','查找','scan',working)+'</div>'
  return '<div class="device-grid">'+items.map((p,i)=>{
   const active=selected?.fingerprint===p.fingerprint
@@ -124,11 +133,12 @@ function codeGraphic(rows){
 }
 function taskCard(){
  if(!task)return ''
+ if(!working&&typeof liveInfo!=='undefined'&&liveInfo&&!task.name&&String(task.text||'').startsWith('实时协同已连接'))return ''
  return '<div class="panel transfer"><div class="spread"><h3>'+esc(task.text)+'</h3>'+
  (working?secondary('cancel','停止'):iconBtn('hide','close','收起结果'))+'</div>'+
  (task.name?meta((task.count>1?task.index+' / '+task.count+' · ':'')+task.name):'')+
  (task.pairCode&&working?'<p class="small">请在对方屏幕上核对本机指纹</p><code class="pin">'+pinText(task.pairCode)+'</code>':'')+
- (invite?'<div class="readout">'+codeGraphic(invite.qr)+'<div class="grow"><span class="small">本机地址 · '+esc(invite.host)+'</span><code class="pin">'+pinText(invite.code)+'</code>'+meta(invite.qr?'在对方点「连接码」拍照识别，或手动核对指纹。':'请当面核对指纹 · 每个文件单独确认')+'<div class="small" id="countdown"></div></div></div>':'')+
+ (invite?'<div class="readout">'+codeGraphic(invite.qr)+'<div class="grow"><span class="small">本机地址 · '+esc(invite.host)+'</span><code class="pin">'+pinText(invite.code)+'</code>'+meta(invite.qr?'在对方点「连接码」识别，或手动核对指纹':'请当面核对指纹 · 每个文件单独确认')+'<div class="small" id="countdown"></div></div></div>':'')+
  collaborationStatus()+'<div id="meter"></div></div>'
 }
 function updateMeter(){
@@ -140,7 +150,7 @@ function updateMeter(){
 function recent(all=false){
  const list=historyItems.slice(0,all?100:3)
  return '<div class="recent">'+(all?'':sub('最近传输',link('page:2','查看全部')))+
- (list.length?list.map((item,n)=>btn('history:'+n,'<span class="file-icon">'+ico(item.received?'down':'send',18)+'</span><div class="grow"><div class="name">'+esc(item.name)+'</div>'+meta(item.time+' · '+size(item.size))+'</div><span class="state '+(item.ok?'ok':'waiting')+'">'+esc(item.state)+'</span>','frow')).join(''):blank('history','完成的收发记录会显示在这里'))+'</div>'
+ (list.length?list.map((item,n)=>btn('history:'+n,'<span class="file-icon">'+ico(item.received?'down':'send',18)+'</span><div class="grow"><div class="name">'+esc(item.name)+'</div>'+meta(relativeTime(item.ts,item.time)+' · '+size(item.size))+'</div><span class="state '+(item.ok?'ok':'waiting')+'">'+esc(item.state)+'</span>','frow',{label:item.name+' · '+item.time})).join(''):blank('history','完成的收发记录会显示在这里'))+'</div>'
 }
 function home(){
  return title('传送',secondary('inbox','收件箱','inbox',working)+secondary('receive','收文件','down',working))+
@@ -167,16 +177,16 @@ function devices(){
  '<div class="detail">'+device(p.label)+'<h3>'+endpoint(p)+'</h3>'+meta(p.host+' · '+(known(p)?'已记住，在线状态待确认':'尚未验证'))+'<code class="fingerprint">'+pinText(p.fingerprint)+'</code>'+
  '<div class="actions">'+mainBtn('use','发给这台设备','send',working)+
  (paired(p)?secondary('page:3','管理授权','shield'):secondary('pairPrompt','配对','shield',working))+'</div></div></div>':
- '<div class="panel">'+blank('devices','还没有记住的接收设备')+meta('首次发送时，核对指纹并勾选记住设备。下次可直接选择它，地址变更时重新查找。')+'</div>')+
+ '<div class="panel">'+blank('devices','还没有记住的接收设备')+meta('首次发送时核对指纹并记住设备，下次可直接发送')+'</div>')+
  '<div class="panel">'+line('plus','手动连接','输入接收端地址与指纹','manual')+line('shield','管理信任','查看及移除已记住的接收端','page:3')+
  line('wifi','跨网络传送','使用已配对设备和自己的中继服务器','relay')+'</div>'
 }
 function permissions(){
  const single=peers.filter(p=>!paired(p))
  return title('授权')+sub('双向配对 · '+pairs.length)+
- '<div class="panel"><p class="small">配对只用于验证设备身份。可以为每台设备单独开启自动收件，接收窗口关闭后不再监听。</p>'+
+ '<div class="panel"><p class="small">配对仅用于核验设备身份，可为每台设备单独开启自动收件</p>'+
  (pairs.map((p,n)=>line('shield',p.label,(p.automatic?'自动接收':'逐项确认')+' · '+pinText(p.fingerprint),'manage:'+n)).join('')||blank('devices','在传送页选择设备并发起配对'))+'</div>'+
- sub('单向记住 · '+single.length)+'<div class="panel">'+meta('仅在发送时验证对方，不自动接收。')+
+ sub('单向记住 · '+single.length)+'<div class="panel">'+meta('仅在发送时核验对方，不自动接收')+
  (single.map(p=>line('shield',p.label,p.host+' · '+pinText(p.fingerprint),'remove:'+peers.indexOf(p))).join('')||blank('shield','暂无单向记住的设备'))+'</div>'
 }
 function appearance(){
@@ -192,19 +202,19 @@ function updatePanel(){
  (hasUpdate()&&u.notes?'<p class="small">'+esc(u.notes)+'</p>':'')+
  (u.phase==='downloading'?'<progress id="updateProgress" max="100" value="'+updateProgress+'"></progress>':'')+
  (ready||u.phase==='available'?mainBtn(ready?'installPrompt':'downloadUpdate',ready?'安装更新':'下载更新','down',working||picking||(ready&&files.length>0)):'')+
- (working||ready&&files.length?meta('请先完成传输或移除待发文件。'):'')+
- '<label class="toggle"><input type="checkbox" id="autoCheck" '+(autoCheck?'checked':'')+'>每天自动检查更新</label>'+
- (autoCheck?'<label class="toggle"><input type="checkbox" id="autoDownload" '+(autoDownload?'checked':'')+'>发现新版时自动下载</label>':'')+
- meta(autoCheck?'应用打开时检查，下载可能消耗移动流量。安装前会请你确认。':'已关闭自动检查，仍可手动检查更新。')+
- (lastCheck?meta('上次检查 · '+new Date(lastCheck).toLocaleString('zh-CN',{hour12:false})):'')+'</div>'
+ (working||ready&&files.length?meta('请先完成传输或移除待发文件'):'')+
+ '<label class="toggle switch-row"><span>每天自动检查更新</span><input type="checkbox" class="switch" id="autoCheck" '+(autoCheck?'checked':'')+'></label>'+
+ (autoCheck?'<label class="toggle switch-row"><span>发现新版时自动下载</span><input type="checkbox" class="switch" id="autoDownload" '+(autoDownload?'checked':'')+'></label>':'')+
+ meta(autoCheck?'应用打开时检查，安装前会请你确认':'已关闭自动检查，仍可手动检查更新')+
+ (lastCheck?meta('上次检查 · '+relativeTime(lastCheck,new Date(lastCheck).toLocaleString('zh-CN',{hour12:false}))):'')+'</div>'
 }
 function settings(){
  return title('设置')+appearance()+
  updatePanel()+
  '<div class="panel">'+sub('本机连接',iconBtn('refresh','wifi','刷新本机地址',working))+meta(localName+' · 仅限局域网')+hostPicker()+
- '<label class="toggle"><input id="advertise" type="checkbox" '+(advertise?'checked ':'')+(working?'disabled':'')+'>接收时允许附近设备发现</label>'+
- meta('仅在等待接收时广播本机名称和公开证书摘要。关闭后仍可手动连接。')+'</div>'+
- (mobile?'<div class="panel"><h3>后台传输</h3><label class="toggle"><input type="checkbox" id="background" '+(background?'checked ':'')+(working?'disabled':'')+'>离开页面后继续收发</label>'+meta('仅在任务期间显示通知，可从通知停止。锁屏时请通过通知返回确认。')+'</div>':'')+
+ '<label class="toggle switch-row"><span>允许附近设备发现本机</span><input id="advertise" class="switch" type="checkbox" '+(advertise?'checked ':'')+(working?'disabled':'')+'></label>'+
+ meta('仅在局域网广播设备名与公钥指纹，关闭后仍可手动连接')+'</div>'+
+ (mobile?'<div class="panel"><h3>后台传输</h3><label class="toggle switch-row"><span>离开页面后继续收发</span><input type="checkbox" class="switch" id="background" '+(background?'checked ':'')+(working?'disabled':'')+'></label>'+meta('任务期间通过通知保活，可随时从通知停止')+'</div>':'')+
  '<div class="panel">'+(mobile?line('adjust','Android 存储与通知','自动导出、只读共享和通知分享','androidOptions'):line('adjust','Windows 设置','收件目录、共享、开机启动和右键发送','windowsSettings'))+
  line('palette','界面语言',window.AnyTossI18n?.get()==='en'?'English · 切换为中文':'简体中文 · Switch to English','lang')+
  line('inbox',mobile?'打开收件箱并导出':'打开收件箱',mobile?'应用私有目录 · 卸载前请导出':inboxPath||'用户目录 / AnyToss / Inbox','inbox')+
@@ -418,7 +428,7 @@ function record(m){
  const state={SAVED:'已保存',DELIVERED:'已送达',REFUSED:'已拒绝',UNCONFIRMED:'待核验',SAVED_ACK_FAILED:'已保存，回执失败'}[m.state]||'未完成'
  const ok=['SAVED','DELIVERED'].includes(m.state)
  historyItems.unshift({name:m.file||task.name||'传输',state,ok,size:m.size,hash:m.hash,received:task.received,
-  text:m.text,time:new Date().toLocaleString('zh-CN',{hour12:false}),peer:m.peer||(task.received?lastSource:task.peer)})
+  text:m.text,ts:Date.now(),time:new Date().toLocaleString('zh-CN',{hour12:false}),peer:m.peer||(task.received?lastSource:task.peer)})
  historyItems=historyItems.slice(0,100);save('tasks',historyItems)
  task.text=m.text
  task.progress=null
@@ -489,7 +499,7 @@ window.onHost=m=>{
   case 'sender':lastSource=(paired(m)?.label||m.label)+' · '+m.host+' · '+(paired(m)?'已配对':'未配对')+' · '+pinText(m.fingerprint);break
   case 'ready':if(!task)task={received:true,text:'',name:'',count:1,index:1,delivered:0,peer:''};invite=m;receiveUntil=Date.now()+(m.wait||120000);task.name='';task.progress=null;task.text=m.continuous?'限时接收中':'等待对方连接';clearInterval(clock);clock=setInterval(countdown,1000);break
   case 'collabOffer':case 'pairOffer':case 'offer':if(!task)task={received:true,text:'收到新请求',name:m.name||'',count:1,index:1,delivered:0,peer:lastSource||''};clearTimeout(noticeTimer);notice='';incoming=m;modal='offer';break
-  case 'dismiss':incoming=null;if(modal==='offer')modal='';break
+  case 'dismiss':incoming=null;if(modal==='offer')modal='';if(!working&&task?.text==='收到新请求')task=null;break
   case 'item':if(!task)task={received:true,text:'正在接收',name:'',count:1,index:1,delivered:0,peer:lastSource||''};Object.assign(task,{name:m.name,index:m.index,count:m.count,progress:null});break
   case 'status':
    if(!task)task={received:true,text:'',name:'',count:1,index:1,delivered:0,peer:lastSource||''}
