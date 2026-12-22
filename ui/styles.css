@@ -559,20 +559,20 @@ input[type=checkbox].switch:disabled{opacity:.42;cursor:not-allowed}
 }
 .glass.night .topbar{box-shadow:inset 0 -1px 0 rgba(255,255,255,.08)}
 @media(min-width:600px){
- /* macOS Tahoe floating translucent sidebar */
+ /* macOS Tahoe floating translucent sidebar with real SVG optical bezel refraction */
  .glass nav{
   margin:12px 0 14px 12px;border-radius:24px;
   background:var(--glass-bg);
-  backdrop-filter:blur(28px) saturate(190%);
+  backdrop-filter:url(#lg-bar-refract) blur(22px) saturate(195%);
   border:1px solid var(--glass-border);
   box-shadow:var(--glass-rim),var(--glass-float);
  }
 }
 @media(max-width:599px){
- /* iOS 26 Floating Liquid Glass Capsule Bottom Tab Bar */
+ /* iOS 26 Floating Liquid Glass Capsule Bottom Tab Bar with real optical refraction */
  .glass nav{
   background:var(--glass-bg);
-  backdrop-filter:blur(30px) saturate(200%);
+  backdrop-filter:url(#lg-bar-refract) blur(22px) saturate(200%);
   border:1px solid var(--glass-border);
   box-shadow:var(--glass-rim),var(--glass-float);
  }
@@ -590,21 +590,29 @@ input[type=checkbox].switch:disabled{opacity:.42;cursor:not-allowed}
  color:#ffffff;
  box-shadow:var(--glass-rim),0 4px 14px rgba(0,0,0,.35);
 }
-/* Optical Liquid Glass Pill Buttons — Fresnel specular highlight + spring swell */
+/* Optical Liquid Glass Pill Buttons — real bevel refraction + pointer specular sheen + spring swell */
 .glass .outline,.glass .badge{
- background:linear-gradient(180deg,rgba(255,255,255,.88) 0%,rgba(246,248,252,.62) 100%);
- backdrop-filter:blur(20px) saturate(185%);
+ position:relative;overflow:hidden;
+ background:linear-gradient(180deg,rgba(255,255,255,.82) 0%,rgba(246,248,252,.56) 100%);
+ backdrop-filter:url(#lg-refract) blur(16px) saturate(190%);
  border:1px solid rgba(255,255,255,.92);
  box-shadow:var(--glass-rim),var(--glass-ctrl-shadow);
- transition:transform .26s var(--spring),background .18s var(--ease-out),box-shadow .2s var(--ease-out);
+ transition:transform .28s var(--spring),background .18s var(--ease-out),box-shadow .2s var(--ease-out);
 }
+.glass .outline::after,.glass .primary::after{
+ content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
+ opacity:0;transition:opacity .22s var(--ease-out);
+ background:radial-gradient(circle 90px at var(--gx,50%) var(--gy,20%),rgba(255,255,255,.45),transparent 70%);
+}
+.glass .outline:hover::after,.glass .primary:hover::after{opacity:1}
+.glass.night .outline::after{background:radial-gradient(circle 90px at var(--gx,50%) var(--gy,20%),rgba(255,255,255,.22),transparent 70%)}
 .glass.night .outline,.glass.night .badge{
  background:linear-gradient(180deg,rgba(255,255,255,.14) 0%,rgba(255,255,255,.06) 100%);
  border-color:rgba(255,255,255,.18);
 }
 .glass .outline:hover{
- transform:scale(1.02) translateY(-.5px);
- background:linear-gradient(180deg,#ffffff 0%,rgba(250,251,255,.82) 100%);
+ transform:scale(1.022) translateY(-.5px);
+ background:linear-gradient(180deg,#ffffff 0%,rgba(250,251,255,.78) 100%);
  border-color:#ffffff;
 }
 .glass.night .outline:hover{
@@ -613,11 +621,12 @@ input[type=checkbox].switch:disabled{opacity:.42;cursor:not-allowed}
 }
 .glass .outline:active,.glass .primary:active{transform:scale(.974) translateY(.5px)}
 .glass .primary{
- background:linear-gradient(180deg,rgba(42,147,255,.94) 0%,rgba(0,122,255,.96) 56%,rgba(0,104,226,.98) 100%);
- backdrop-filter:blur(16px) saturate(180%);
- border:1px solid rgba(255,255,255,.42);
- box-shadow:inset 0 1.5px 1px rgba(255,255,255,.58),inset 0 -1px 1px rgba(120,192,255,.32),0 6px 18px rgba(0,122,255,.28),0 1px 3px rgba(0,70,170,.18);
- transition:transform .26s var(--spring),filter .16s var(--ease-out),box-shadow .2s var(--ease-out);
+ position:relative;overflow:hidden;
+ background:linear-gradient(180deg,rgba(42,147,255,.92) 0%,rgba(0,122,255,.94) 56%,rgba(0,104,226,.96) 100%);
+ backdrop-filter:url(#lg-refract) blur(14px) saturate(185%);
+ border:1px solid rgba(255,255,255,.44);
+ box-shadow:inset 0 1.5px 1px rgba(255,255,255,.60),inset 0 -1px 1px rgba(120,192,255,.34),0 6px 18px rgba(0,122,255,.28),0 1px 3px rgba(0,70,170,.18);
+ transition:transform .28s var(--spring),filter .16s var(--ease-out),box-shadow .2s var(--ease-out);
 }
 .glass.night .primary{
  background:linear-gradient(180deg,rgba(64,156,255,.96) 0%,rgba(10,132,255,.96) 100%);

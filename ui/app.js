@@ -306,14 +306,17 @@ function dialog(animate=false){
 function applyTheme(){
  const app=$('.app')
  if(!app){draw();return}
+ window.LiquidGlass?.capture()
  const dark=scheme===2||(scheme===0&&(systemDark??sysDark.matches))
  if(dark!==lastTheme){lastTheme=dark;send('appearance',{dark})}
  skins.forEach((s,i)=>app.classList.toggle(s,i===skin))
  app.classList.toggle('night',dark)
  document.querySelectorAll('[data-go^="skin:"]').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.go.split(':')[1])===skin)))
  document.querySelectorAll('[data-go^="mode:"]').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.go.split(':')[1])===scheme)))
+ window.LiquidGlass?.sync()
 }
 function draw(reset=false){
+ window.LiquidGlass?.capture()
  const focused=document.activeElement,focus=focused?.dataset?.go,oldScroll=reset?0:$('.main')?.scrollTop||0
  const scrollSheet=$('.sheet-body')?.scrollTop||0
  const edit=focused?.matches('.sheet input:not([type=checkbox]),.sheet textarea')?[focused.id,focused.selectionStart,focused.selectionEnd]:null
@@ -346,6 +349,7 @@ function draw(reset=false){
  }
  updateMeter()
  countdown()
+ window.LiquidGlass?.sync()
 }
 function countdown(){
  const el=$('#countdown')

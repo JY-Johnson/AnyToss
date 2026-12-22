@@ -86,7 +86,7 @@ public final class MainActivity extends Activity {
                     String mime=switch(asset){
                         case "index.html" -> "text/html";
                         case "styles.css" -> "text/css";
-                        case "app.js","art.js","collab.js","i18n.js" -> "application/javascript";
+                        case "app.js","art.js","collab.js","i18n.js","liquid-glass.js" -> "application/javascript";
                         default -> null;
                     };
                     if(mime!=null) try{
