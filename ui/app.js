@@ -521,10 +521,20 @@ window.onHost=m=>{
   case 'result':record(m);break
   case 'error':
    if(!task)task={received:false}
-   record(m);break
+   record(m)
+   if(typeof collabReturnModal!=='undefined'&&collabReturnModal==='shareBrowse'){
+    sharedError=m.text||'远程文件操作未完成'
+    collabReturnModal=''
+    modal='shareBrowse'
+   }
+   break
   case 'idle':
    working=false;invite=incoming=null;clearInterval(clock)
    if(modal==='offer')modal=''
+   if(typeof collabReturnModal!=='undefined'&&collabReturnModal==='shareBrowse'){
+    collabReturnModal=''
+    modal='shareBrowse'
+   }
    if(task?.delivered&&files.length)task.text+='。已送达 '+task.delivered+' 项，保留 '+files.length+' 项待处理'
    break
   default:return

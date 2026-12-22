@@ -262,8 +262,9 @@ sealed partial class TossWindow : Form {
         started=true;
         engine.BeginOutputReadLine();
         engine.BeginErrorReadLine();
+        Directory.CreateDirectory(inbox);
         Write(new{data,inbox,password=Password(),name=Environment.MachineName});
-        Write(new{cmd="shareDirectory",path=prefs.Shared??""});
+        Write(new{cmd="shareDirectory",path=string.IsNullOrWhiteSpace(prefs.Shared)?inbox:prefs.Shared});
         core.Navigate(Origin+"index.html");
     }
 

@@ -348,6 +348,44 @@ public class SessionTest {
         b.await("presence");
     }
 
+    @Test public void liveControlDenialAndDynamicCapabilitySync() throws Exception {
+        pair();
+        right.enablePresence(true,false);
+        b.await("presence");
+
+        JsonObject conn=new JsonObject();
+        conn.addProperty("cmd","liveConnect");conn.addProperty("host",HOST);conn.addProperty("pin",bob.fingerprint());
+        left.handle(conn,List.of());
+        a.await("liveConnected");b.await("liveConnected");
+
+        // Initial peer capabilities show remoteControl is false.
+        JsonObject peerCaps=a.await("livePeerCaps");
+        assertFalse(peerCaps.getAsJsonObject("capabilities").get("remoteControl").getAsBoolean());
+
+        // Sending control before permission is granted triggers explicit denial (not silent drop).
+        JsonObject ctrl=new JsonObject();
+        ctrl.addProperty("type","control");ctrl.addProperty("action","click");
+        left.sendLive(ctrl);
+        JsonObject denied=a.await("liveDenied");
+        assertEquals("remoteControl",denied.get("capability").getAsString());
+
+        // Dynamically granting remoteControl pushes updated livePeerCaps and allows control immediately.
+        JsonObject grant=new JsonObject();
+        grant.addProperty("cmd","pairCapability");grant.addProperty("pin",alice.fingerprint());
+        grant.addProperty("capability","remoteControl");grant.addProperty("enabled",true);
+        right.handle(grant,List.of());b.await("pairs");
+        JsonObject updatedCaps=a.await("livePeerCaps");
+        assertTrue(updatedCaps.getAsJsonObject("capabilities").get("remoteControl").getAsBoolean());
+
+        left.sendLive(ctrl);
+        assertEquals("click",b.await("liveControl").getAsJsonObject("data").get("action").getAsString());
+
+        left.disconnectLive();
+        a.await("liveDisconnected");b.await("liveDisconnected");
+        right.enablePresence(false,false);
+        b.await("presence");
+    }
+
     @Test public void multiLevelRemoteBrowseUploadMkdirAndFolderSync() throws Exception {
         pair();
         JsonObject grant=new JsonObject();

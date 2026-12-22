@@ -44,6 +44,7 @@ public final class Client implements Closeable {
     private volatile LiveSession activeLive;
     private volatile Lan liveLan;
     private volatile String livePeerPin;
+    private volatile long lastDeniedAt;
     private volatile FolderSync folderSync;
     private volatile String lastClipboardHash="";
     private volatile Nearby.Presence udpPresence;
@@ -424,6 +425,7 @@ public final class Client implements Closeable {
         activeLive=live;
         livePeerPin=pin;
         event("liveConnected","pin",pin,"peer",peerName,"capabilities",liveCaps(pin));
+        sendLiveCaps(pin);
         try{
             live.run(msg->handleLiveIncoming(pin,peerName,msg));
         }finally{
@@ -431,6 +433,13 @@ public final class Client implements Closeable {
             livePeerPin=null;
             event("liveDisconnected","pin",pin,"peer",peerName);
         }
+    }
+
+    private void sendLiveCaps(String pin){
+        JsonObject msg=new JsonObject();
+        msg.addProperty("type","caps");
+        msg.add("capabilities",liveCaps(pin));
+        sendLive(msg);
     }
 
     private JsonObject liveCaps(String pin){
@@ -443,6 +452,15 @@ public final class Client implements Closeable {
         String type=msg.has("type")?msg.get("type").getAsString():"";
         switch(type){
             case "status" -> event("liveStatus","pin",pin,"peer",peerName,"data",msg);
+            case "caps" -> {
+                if(msg.has("capabilities")&&msg.get("capabilities").isJsonObject())
+                    event("livePeerCaps","pin",pin,"peer",peerName,"capabilities",msg.getAsJsonObject("capabilities"));
+            }
+            case "denied" -> {
+                String cap=msg.has("capability")?msg.get("capability").getAsString():"";
+                String reason=msg.has("message")?msg.get("message").getAsString():"对方未开启该功能授权";
+                event("liveDenied","pin",pin,"peer",peerName,"capability",cap,"message",reason);
+            }
             case "clipboard" -> {
                 if(!pairs.allowed(pin,"clipboard"))return;
                 String text=msg.has("text")?msg.get("text").getAsString():"";
@@ -461,7 +479,19 @@ public final class Client implements Closeable {
                 event("liveNotificationAction","pin",pin,"peer",peerName,"data",msg);
             }
             case "control" -> {
-                if(!pairs.allowed(pin,"remoteControl"))return;
+                if(!pairs.allowed(pin,"remoteControl")){
+                    long now=System.currentTimeMillis();
+                    if(now-lastDeniedAt>3000){
+                        lastDeniedAt=now;
+                        JsonObject deny=new JsonObject();
+                        deny.addProperty("type","denied");
+                        deny.addProperty("capability","remoteControl");
+                        deny.addProperty("message","对方尚未允许本机遥控，请在对方「授权 → "+label+"」打开遥控开关");
+                        sendLive(deny);
+                        event("notice","text",peerName+" 正在请求遥控本机，请前往「授权 → "+peerName+"」开启遥控权限");
+                    }
+                    return;
+                }
                 event("liveControl","pin",pin,"peer",peerName,"data",msg);
             }
             case "syncSignal" -> {
@@ -516,7 +546,8 @@ public final class Client implements Closeable {
         return (in,out,pin)->{
             String peer=pairs.name(pin);
             FolderArchive.Directory root=shared;
-            Path writable=pairs.allowed(pin,"remoteFiles")?sharedWritable:null;
+            Path writable=sharedWritable;
+            if(root==null)event("notice","text",peer+" 请求查看远程文件，请先在设置中配置共享目录");
             textOnly=true;
             try{
                 SharedFiles.serve(in,out,root,writable,(action,entry)->{
@@ -670,6 +701,7 @@ public final class Client implements Closeable {
                             boolean enabled=m.get("enabled").getAsBoolean();
                             pairs.setPermission(pin,cap,enabled);
                             event("pairs","list",pairs.list());
+                            if(activeLive!=null&&pin.equals(livePeerPin))sendLiveCaps(pin);
                         }else{
                             pairs.change(m.get("pin").getAsString(),cmd.equals("unpair")
                                     ?null:m.get("enabled").getAsBoolean());

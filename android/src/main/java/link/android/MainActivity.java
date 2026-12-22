@@ -154,9 +154,6 @@ public final class MainActivity extends Activity {
             NotificationShare.handleRemoteAction(this,key,action,reply);
         }
         if(kind.equals("idle")){
-            liveActive=false;
-            NotificationShare.setLiveForwarder(null,null);
-            detachClipboardWatcher();
             TransferService.end(this,client);
             ongoing=false;
             busy=false;

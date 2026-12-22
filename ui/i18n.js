@@ -29,7 +29,7 @@
   '界面语言':'Language','切换为英文':'Switch to English','切换为中文':'Switch to Chinese',
   '发送文字或链接':'Send Text or Link','发送文字':'Send Text','读取剪贴板':'Read Clipboard',
   '收到的文字':'Received Text','打开链接':'Open Link','复制':'Copy',
-  '浏览目录':'Browse','同步顶层':'Sync Top-Level','返回上级':'Up','上传已选文件':'Upload Selected','新建文件夹':'New Folder',
+  '浏览目录':'Browse','刷新目录':'Refresh','同步顶层':'Sync Top-Level','返回上级':'Up','上传已选文件':'Upload Selected','新建文件夹':'New Folder',
   '左键':'Left Click','右键':'Right Click','双击':'Double Click','上滚':'Scroll Up','下滚':'Scroll Down',
   '回车':'Enter','退格':'Backspace','上一曲':'Prev','播放/暂停':'Play/Pause','下一曲':'Next',
   '音量−':'Vol −','音量＋':'Vol +','静音':'Mute','锁屏':'Lock PC',
