@@ -16,7 +16,7 @@ function save(key,value){
 }
 let skin=load('skin',0),scheme=load('scheme',0),peers=load('peers',[]),historyItems=load('tasks',[])
 let advertise=load('advertise',true),localIP=load('localIP',''),localName='',localPin='',addresses=[],winMaximized=false
-let page=0,modal='',selected=null,files=[],incoming=null,working=false,scanning=false,picking=false
+let page=0,modal='',lastModal='',selected=null,files=[],incoming=null,working=false,scanning=false,picking=false
 let discovered=[],task=null,invite=null,entry=null,notice='',noticeTimer,lastTheme=null,remember=false
 let manualHost='',manualPin='',lastSource='',receiveUntil=0,folderChosen=false,systemDark=null
 let adapters={}
@@ -233,7 +233,7 @@ function content(){
  if(page===4)return settings()
  return nearby()
 }
-function dialog(){
+function dialog(animate=false){
  if(!modal)return ''
  let heading='',body='',buttons=''
  const back=secondary('close','取消')
@@ -300,8 +300,18 @@ function dialog(){
  }else if(modal==='wipe'){
   heading='清空传输记录？';body='<p>收件箱中的文件会保留。</p>';buttons=back+mainBtn('wipeNow','清空')
  }else return ''
- return '<div class="sheet-wrap"><section role="dialog" class="sheet" aria-modal="true" aria-labelledby="prompt"><div class="spread"><h2 id="prompt">'+heading+'</h2>'+
+ return '<div class="sheet-wrap'+(animate?' entering':'')+'"><section role="dialog" class="sheet" aria-modal="true" aria-labelledby="prompt"><div class="spread"><h2 id="prompt">'+heading+'</h2>'+
   (modal==='offer'?'':iconBtn('close','close','关闭'))+'</div><div class="sheet-body">'+body+'</div><div class="actions">'+buttons+'</div></section></div>'
+}
+function applyTheme(){
+ const app=$('.app')
+ if(!app){draw();return}
+ const dark=scheme===2||(scheme===0&&(systemDark??sysDark.matches))
+ if(dark!==lastTheme){lastTheme=dark;send('appearance',{dark})}
+ skins.forEach((s,i)=>app.classList.toggle(s,i===skin))
+ app.classList.toggle('night',dark)
+ document.querySelectorAll('[data-go^="skin:"]').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.go.split(':')[1])===skin)))
+ document.querySelectorAll('[data-go^="mode:"]').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.go.split(':')[1])===scheme)))
 }
 function draw(reset=false){
  const focused=document.activeElement,focus=focused?.dataset?.go,oldScroll=reset?0:$('.main')?.scrollTop||0
@@ -309,6 +319,8 @@ function draw(reset=false){
  const edit=focused?.matches('.sheet input:not([type=checkbox]),.sheet textarea')?[focused.id,focused.selectionStart,focused.selectionEnd]:null
  const dark=scheme===2||(scheme===0&&(systemDark??sysDark.matches))
  if(dark!==lastTheme){lastTheme=dark;send('appearance',{dark})}
+ const animateModal=Boolean(modal&&modal!==lastModal)
+ lastModal=modal
  serial=0
  $('#stage').innerHTML='<div class="app '+skins[skin]+(dark?' night':'')+(mobile?' android':'')+'">'+
  '<header class="topbar'+(host&&!mobile?' desktop-chrome':'')+'" '+(modal?'inert':'')+'><div class="brand">'+bird(31)+'AnyToss <span>随传</span></div><div class="actions">'+
@@ -322,7 +334,7 @@ function draw(reset=false){
  '</div></header>'+
  '<div class="frame" '+(modal?'inert':'')+'><nav aria-label="应用导航">'+names.map((name,i)=>(i===4?'<div class="spacer"></div>':'')+btn('page:'+i,ico(symbols[i],20)+name,'nav',{pressed:page===i||(i===1&&page===5)})).join('')+
  '<div class="local"><strong>'+esc(localName||'本机')+'</strong><span class="small">'+ico('shield',14)+'端到端加密</span></div></nav>'+
- '<div class="main"><div class="content">'+content()+'</div></div></div>'+dialog()+'<div role="status" class="msg">'+esc(notice)+'</div></div>'
+ '<div class="main"><div class="content">'+content()+'</div></div></div>'+dialog(animateModal)+'<div role="status" class="msg">'+esc(notice)+'</div></div>'
  if(window.AnyTossI18n)window.AnyTossI18n.apply($('#stage'))
  $('.main').scrollTop=oldScroll
  if($('.sheet-body'))$('.sheet-body').scrollTop=scrollSheet
@@ -400,8 +412,8 @@ function activate(cmd){
   case 'wipeNow':historyItems=[];save('tasks',historyItems);modal='';break
   case 'close':modal='';break
   case 'hide':if(!working)task=null;break
-  case 'skin':skin=n;save('skin',skin);break
-  case 'mode':scheme=n;save('scheme',scheme);break
+  case 'skin':skin=n;save('skin',skin);applyTheme();return
+  case 'mode':scheme=n;save('scheme',scheme);applyTheme();return
   case 'manual':stopDiscovery();usbTarget=null;manualHost=selected?.host||'';manualPin='';modal=id;break
   case 'connect':{
    const address=manualHost.trim(),code=manualPin.replace(/[ -]/g,'').toLowerCase()
@@ -456,7 +468,7 @@ window.onHost=m=>{
    if(page!==4&&page!==0||modal||working)return
    break
   case 'winState':winMaximized=!!m.maximized;break
-  case 'systemTheme':systemDark=m.dark;break
+  case 'systemTheme':systemDark=m.dark;applyTheme();return
   case 'adapters':adapters=m.hints;return
   case 'init':
    addresses=m.hosts.slice().sort((a,b)=>(adapters[a]?.rank??3)-(adapters[b]?.rank??3));localName=m.name
@@ -574,7 +586,7 @@ document.addEventListener('drop',e=>{
  if(host.postMessageWithAdditionalObjects)host.postMessageWithAdditionalObjects({cmd:'drop'},list)
  else notify('当前系统请使用选择文件按钮')
 })
-sysDark.addListener(()=>draw())
+sysDark.addListener(()=>applyTheme())
 if(host)host.addEventListener('message',e=>window.onHost(e.data))
 draw()
 send('init')
