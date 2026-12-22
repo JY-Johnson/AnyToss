@@ -31,8 +31,9 @@ public final class MainActivity extends Activity {
     private AndroidOptions options;
     private Updates updates;
     private Path inbox, exporting;
-    private boolean ready, busy, foreground, ongoing, liveActive;
+    private boolean ready, busy, foreground, ongoing, liveActive, presenceWanted, presenceAdvertise = true;
     private ClipboardManager.OnPrimaryClipChangedListener clipListener;
+    private android.net.wifi.WifiManager.MulticastLock multicastLock;
     private final List<String> beforeReady=new ArrayList<>();
     private Intent shared;
     private Uri folder;
@@ -229,8 +230,20 @@ public final class MainActivity extends Activity {
                     catch(RuntimeException e){client.event("notice","text","无法打开链接");}
                 }
             }
+            case "presence" -> {
+                presenceWanted=m.has("enabled")&&m.get("enabled").getAsBoolean();
+                presenceAdvertise=!m.has("advertise")||m.get("advertise").getAsBoolean();
+                if(presenceWanted&&foreground)acquireMulticast();
+                else if(!presenceWanted&&!ongoing)releaseMulticast();
+                client.enablePresence(presenceWanted&&foreground,presenceAdvertise);
+            }
+            case "disconnectLive" -> client.disconnectLive();
+            case "liveConnect" -> {
+                if(!foreground)return;
+                client.handle(m,files);
+            }
             case "liveSend" -> client.handle(m,files);
-            case "send","sendText","sendMany","receive","pair","collab","relaySend","relaySendText","relayCollab","relayReceive","liveConnect" -> {
+            case "send","sendText","sendMany","receive","pair","collab","relaySend","relaySendText","relayCollab","relayReceive" -> {
                 if(busy){client.event("notice","text","请先完成当前任务");return;}
                 if(!foreground){client.event("idle");return;}
                 if(("sendMany".equals(cmd)||"relaySend".equals(cmd))&&folder!=null){
@@ -510,7 +523,31 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(code,permissions,grants);
         if(code==91)client.event("background","enabled",grants.length>0&&grants[0]==android.content.pm.PackageManager.PERMISSION_GRANTED&&TransferService.available(this));
     }
-    @Override protected void onStart(){super.onStart();foreground=true;}
+    private void acquireMulticast(){
+        try{
+            if(multicastLock==null){
+                android.net.wifi.WifiManager wm=getApplicationContext().getSystemService(android.net.wifi.WifiManager.class);
+                if(wm!=null){
+                    multicastLock=wm.createMulticastLock("AnyToss:discovery");
+                    multicastLock.setReferenceCounted(false);
+                }
+            }
+            if(multicastLock!=null&&!multicastLock.isHeld())multicastLock.acquire();
+        }catch(RuntimeException ignored){}
+    }
+    private void releaseMulticast(){
+        try{
+            if(multicastLock!=null&&multicastLock.isHeld())multicastLock.release();
+        }catch(RuntimeException ignored){}
+    }
+    @Override protected void onStart(){
+        super.onStart();
+        foreground=true;
+        if(ready&&presenceWanted){
+            acquireMulticast();
+            client.enablePresence(true,presenceAdvertise);
+        }
+    }
     private void systemTheme(Configuration config){
         client.event("systemTheme","dark",(config.uiMode&Configuration.UI_MODE_NIGHT_MASK)==Configuration.UI_MODE_NIGHT_YES);
     }
@@ -521,7 +558,11 @@ public final class MainActivity extends Activity {
     @Override protected void onStop(){
         foreground=false;
         if(ready)client.event("scanned");
-        if(!isChangingConfigurations()&&!ongoing)client.cancel();
+        if(!isChangingConfigurations()&&!ongoing){
+            client.enablePresence(false,false);
+            releaseMulticast();
+            client.cancel();
+        }
         super.onStop();
     }
     private void sendBatteryStatus(){
@@ -572,6 +613,7 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy(){
         ready=false;
         liveActive=false;
+        releaseMulticast();
         NotificationShare.setLiveForwarder(null,null);
         detachClipboardWatcher();
         TransferService.end(this,client);

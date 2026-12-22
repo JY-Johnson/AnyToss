@@ -234,6 +234,7 @@ sealed partial class TossWindow : Form {
                 if(kind=="init"){
                     ready=true;
                     Emit(new{kind="inboxPath",path=inbox});
+                    if(!Checking)Emit(new{kind="firewall",ok=HasFirewallRule()});
                     if(pending!=null){Launch(pending);pending=null;}
                 }
             });
@@ -280,7 +281,16 @@ sealed partial class TossWindow : Form {
 #endif
             switch(cmd){
                 case "windowsSettings":Post(Settings);break;
+                case "fixFirewall":if(!Checking)Post(FixFirewall);break;
                 case "androidDevices":Post(Devices);break;
+                case "presence":
+                    if(!Checking)Write(new{cmd,enabled=m.TryGetProperty("enabled",out var en)&&en.ValueKind==JsonValueKind.True,
+                        advertise=!m.TryGetProperty("advertise",out var adv)||adv.ValueKind!=JsonValueKind.False});
+                    break;
+                case "disconnectLive":Write(new{cmd});break;
+                case "liveConnect":
+                    Write(TransferRequest(cmd,m));
+                    break;
                 case "clipboardRead":
                     string clip=Clipboard.GetText();
                     if(clip.Length>65536)throw new IOException("剪贴板文字超过 65536 个字符");
@@ -347,7 +357,6 @@ sealed partial class TossWindow : Form {
                 case "relaySendText":
                 case "relayCollab":
                 case "relayReceive":
-                case "liveConnect":
                     if(running)return;
                     Write(TransferRequest(cmd,m));
                     running=true;

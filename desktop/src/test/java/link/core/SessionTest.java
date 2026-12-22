@@ -301,18 +301,21 @@ public class SessionTest {
             grant.addProperty("capability",cap);grant.addProperty("enabled",true);
             right.handle(grant,List.of());b.await("pairs");
         }
-        listen();
+        // Enable always-on passive server on right (no manual receive click needed!).
+        right.enablePresence(true,false);
+        b.await("presence");
+
         JsonObject conn=new JsonObject();
         conn.addProperty("cmd","liveConnect");conn.addProperty("host",HOST);conn.addProperty("pin",bob.fingerprint());
         left.handle(conn,List.of());
         a.await("liveConnected");b.await("liveConnected");
 
-        // Clipboard sync + echo suppression.
+        // Clipboard sync.
         JsonObject clip=new JsonObject();clip.addProperty("type","clipboard");clip.addProperty("text","实时剪贴板 123");
         left.sendLive(clip);
         assertEquals("实时剪贴板 123",b.await("liveClipboard").get("text").getAsString());
 
-        // Phone notification -> PC, and PC reply -> Phone.
+        // Phone notification -> PC.
         JsonObject notif=new JsonObject();
         notif.addProperty("type","notification");notif.addProperty("key","k1");
         notif.addProperty("app","org.chat");notif.addProperty("title","张三");
@@ -326,13 +329,23 @@ public class SessionTest {
         left.sendLive(ctrl);
         assertEquals("play",b.await("liveControl").getAsJsonObject("data").get("key").getAsString());
 
-        // Battery status.
+        // Concurrent file transfer WHILE Live Sync is still connected (no manual receive needed!).
+        send("concurrent.txt");
+        allow("offer",true);
+        assertEquals("DELIVERED",a.await("result").get("state").getAsString());
+        assertEquals("SAVED",b.await("result").get("state").getAsString());
+        a.await("idle");
+        assertTrue(Files.exists(inbox.resolve("concurrent.txt")));
+
+        // Live Sync still works after concurrent file transfer!
         JsonObject st=new JsonObject();st.addProperty("type","status");st.addProperty("battery",77);st.addProperty("charging",true);
         left.sendLive(st);
         assertEquals(77,b.await("liveStatus").getAsJsonObject("data").get("battery").getAsInt());
 
-        left.cancel();right.cancel();
-        ended();
+        left.disconnectLive();
+        a.await("liveDisconnected");b.await("liveDisconnected");
+        right.enablePresence(false,false);
+        b.await("presence");
     }
 
     @Test public void multiLevelRemoteBrowseUploadMkdirAndFolderSync() throws Exception {

@@ -177,9 +177,42 @@ sealed partial class TossWindow {
         return button;
     }
 
+    static bool HasFirewallRule(){
+        try{
+            using var p=Process.Start(new ProcessStartInfo("netsh","advfirewall firewall show rule name=\"AnyToss LAN TCP\""){
+                UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true
+            });
+            if(p==null)return false;
+            string outText=p.StandardOutput.ReadToEnd();
+            p.WaitForExit(3000);
+            return p.ExitCode==0&&outText.Contains("43821");
+        }catch{return false;}
+    }
+
+    void FixFirewall(){
+        string java=Path.Combine(Root,"runtime","bin","java.exe");
+        string prog=File.Exists(java)?$" program=\"{java}\"":"";
+        string script=
+            $"netsh advfirewall firewall delete rule name=\"AnyToss LAN TCP\" >nul 2>&1 & "+
+            $"netsh advfirewall firewall delete rule name=\"AnyToss LAN UDP\" >nul 2>&1 & "+
+            $"netsh advfirewall firewall add rule name=\"AnyToss LAN TCP\" dir=in action=allow protocol=TCP localport=43821 profile=private,domain{prog} & "+
+            $"netsh advfirewall firewall add rule name=\"AnyToss LAN UDP\" dir=in action=allow protocol=UDP localport=43822 profile=private,domain{prog}";
+        try{
+            using var p=Process.Start(new ProcessStartInfo("cmd.exe","/c "+script){
+                UseShellExecute=true,Verb="runas",WindowStyle=ProcessWindowStyle.Hidden
+            });
+            p?.WaitForExit(15000);
+            bool ok=HasFirewallRule();
+            Emit(new{kind="firewall",ok});
+            Emit(new{kind="notice",text=ok?"已放行 Windows 防火墙局域网端口 43821 / 43822":"未完成防火墙放行，请确认管理员授权提示"});
+        }catch(Exception){
+            Emit(new{kind="notice",text="已取消防火墙放行"});
+        }
+    }
+
     void Settings(){
         if(!ready||installing)return;
-        using var form=Dialog("随传 · Windows 设置",516);
+        using var form=Dialog("随传 · Windows 设置",554);
         string? receive=prefs.Inbox,share=prefs.Shared,adb=prefs.Adb,scrcpy=prefs.Scrcpy;
         string fallback=isolated?Path.Combine(data,"Inbox"):DefaultInbox;
         void PathField(int y,string title,string? current,string empty,string? tool,Action<string?> set){
@@ -212,9 +245,10 @@ sealed partial class TossWindow {
         var menu=new CheckBox{Text="资源管理器右键「通过随传发送」",AutoSize=true,Left=20,Top=341,Enabled=!isolated,Checked=!isolated&&ShellSetup.Menu};
         form.Controls.AddRange([auto,menu]);
         Caption(form,isolated?"隔离测试模式 · 不写入登录启动和右键菜单。":"只影响当前用户。Windows 11 可在「显示更多选项」中找到右键菜单。",382,48);
-        ButtonAt(form,"配置本地 Agent…",20,456,160,ConfigureAgent);
-        form.CancelButton=ButtonAt(form,"取消",368,456,90,form.Close);
-        form.AcceptButton=ButtonAt(form,"保存",466,456,92,()=>{
+        ButtonAt(form,"放行局域网防火墙…",20,438,168,FixFirewall);
+        ButtonAt(form,"配置本地 Agent…",196,438,156,ConfigureAgent);
+        form.CancelButton=ButtonAt(form,"取消",368,494,90,form.Close);
+        form.AcceptButton=ButtonAt(form,"保存",466,494,92,()=>{
             if(share!=prefs.Shared&&share!=null&&MessageBox.Show(form,
                 "请确认该目录内没有私密文件。允许通过随传以只读方式共享以下目录？\n\n"+share,
                 "确认共享",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;

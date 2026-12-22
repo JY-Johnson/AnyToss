@@ -78,9 +78,14 @@ public final class Lan implements Closeable {
     public static List<String> interfaces() throws SocketException {
         List<String> list = new ArrayList<>();
         for (NetworkInterface nic : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-            for (InetAddress ip : Collections.list(nic.getInetAddresses())) {
-                if (local(ip) && !ip.isLoopbackAddress()) list.add(ip.getHostAddress());
-            }
+            try {
+                if (!nic.isUp() || nic.isLoopback()) continue;
+                String name = (nic.getName() + " " + nic.getDisplayName()).toLowerCase(Locale.ROOT);
+                if (name.contains("clash") || name.contains("tun") || name.contains("tap")) continue;
+                for (InetAddress ip : Collections.list(nic.getInetAddresses())) {
+                    if (local(ip) && !ip.isLoopbackAddress()) list.add(ip.getHostAddress());
+                }
+            } catch (SocketException ignored) {}
         }
         return list;
     }
@@ -252,14 +257,8 @@ public final class Lan implements Closeable {
         return listen(host,port,identity,inbox,ready,approval,status,"",WAIT_MS);
     }
 
-    Result listen(String host,int port,Identity identity,Path inbox,Consumer<Invitation> ready,
-                  Approval approval,Observer status,String label,int timeout) throws IOException {
-        SSLServerSocket server = track((SSLServerSocket) identity.context().getServerSocketFactory()
-                .createServerSocket(port, 1, address(host)));
-        server.setSoTimeout(timeout);
-        ready.accept(new Invitation(host, server.getLocalPort(), identity.pin()));
-        SSLSocket socket = track((SSLSocket) server.accept());
-        server.close();
+    /** Handles a single already-accepted TLS socket (used by both one-shot listen and always-on foreground server). */
+    Result handleAccepted(SSLSocket socket,Path inbox,Approval approval,Observer status,String label) throws IOException {
         if (!local(socket.getInetAddress())) throw new IOException("仅接受私网或回环地址");
         if(!label.isEmpty())socket.setWantClientAuth(true);
         boolean modern=handshake(socket,!label.isEmpty());
@@ -268,7 +267,6 @@ public final class Lan implements Closeable {
         status.accept("请求来源 " + address + (modern?"":"（身份未认证）"));
         DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
         DataOutputStream out = new DataOutputStream(socket.getOutputStream());
-        // An unprefixed v1 offer is still a complete single-file session.
         final int count;
         String fingerprint=null;
         if(modern){
@@ -317,6 +315,17 @@ public final class Lan implements Closeable {
             if (result.state() != State.SAVED) break;
         }
         return result;
+    }
+
+    Result listen(String host,int port,Identity identity,Path inbox,Consumer<Invitation> ready,
+                  Approval approval,Observer status,String label,int timeout) throws IOException {
+        SSLServerSocket server = track((SSLServerSocket) identity.context().getServerSocketFactory()
+                .createServerSocket(port, 1, address(host)));
+        server.setSoTimeout(timeout);
+        ready.accept(new Invitation(host, server.getLocalPort(), identity.pin()));
+        SSLSocket socket = track((SSLSocket) server.accept());
+        server.close();
+        return handleAccepted(socket, inbox, approval, status, label);
     }
 
     Result relaySend(String endpoint,String room,String code,List<Item> items,Observer status,

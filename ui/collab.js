@@ -7,7 +7,7 @@ let groupPins=[],groupStates={},sharedList=[],sharedEntries=[],sharedPath='',sha
 let relayHost=readPref('relayHost',''),relayRoom='',relayPeer='',relayP2p=readPref('relayP2p',true),relayStun=readPref('relayStun','')
 let deviceGroups=readPref('deviceGroups',{}),groupFilter=''
 let liveInfo=null,peerStatuses={},liveNotifications=[],remoteText='',newFolderName=''
-let replyDrafts={},autoSyncActive=false
+let replyDrafts={},autoSyncActive=false,firewallOk=null,presenceActive=false
 
 function destination(peer){
  return {host:peer.host,pin:peer.fingerprint,...(peer.port?{port:peer.port}:{})}
@@ -49,13 +49,17 @@ function batteryBadge(pin){
 }
 
 function collaborationBar(){
- let html='<div class="actions tools">'
+ let html=''
+ if(!mobile&&firewallOk===false){
+  html+=line('warn','Windows 防火墙尚未放行随传端口','点击一键放行 43821 / 43822 端口，以便手机自动发现并互联','fixFirewall')
+ }
+ html+='<div class="actions tools">'
  html+=secondary('compose','发文字 / 剪贴板','doc',working)
  if(files.length&&!folderChosen&&pairs.length>1)
   html+=secondary('group','群发 ('+pairs.length+')','devices',working)
  if(selected&&paired(selected)){
   html+=secondary('shareBrowse','远程文件','folder',working)
-  if(!liveInfo)html+=secondary('liveConnect','实时协同','wifi',working)
+  if(!liveInfo)html+=mainBtn('liveConnect','双端实时互联','wifi')
  }
  if(liveInfo){
   html+=secondary('remotePad','遥控电脑','play')
@@ -64,14 +68,16 @@ function collaborationBar(){
  }
  if(selected?.port)
   html+='<span class="badge">USB 通道 · '+esc(selected.label)+'</span>'
+ if(presenceActive&&localIP&&localIP!=='127.0.0.1')
+  html+='<span class="badge"><i class="dot"></i> 本机已在线 · '+esc(localIP)+'</span>'
  html+='</div>'
  if(liveInfo){
   const st=peerStatuses[liveInfo.pin]
   const batt=st&&st.battery>=0?(' · 电量 '+st.battery+'%'+(st.charging?'（充电中）':'')):''
-  html+='<div class="panel"><div class="spread"><div><strong>实时协同已连接 · '+esc(liveInfo.peer)+'</strong>'+
-   meta('已启用双向加密实时通道'+batt+' · 剪贴板、通知与远控按单台授权生效')+'</div><div class="actions">'+
+  html+='<div class="panel"><div class="spread"><div><strong>双端实时互联已连接 · '+esc(liveInfo.peer)+'</strong>'+
+   meta('已启用双向加密实时通道'+batt+' · 可同时收发文件、同步剪贴板、接收通知与遥控')+'</div><div class="actions">'+
    secondary('remotePad','触控板/键鼠','play')+secondary('notifCenter','通知 ('+liveNotifications.length+')','doc')+
-   secondary('cancel','断开协同','close')+'</div></div></div>'
+   secondary('disconnectLive','断开互联','close')+'</div></div></div>'
  }
  if(receivedText){
   const url=extractUrl(receivedText)
@@ -228,8 +234,8 @@ function collaborationDialog(back){
 }
 
 function collaborationAction(id,n,param=''){
- if(['windowsSettings','androidDevices','androidOptions'].includes(id)){
-  if(working)notify('请先完成当前任务')
+ if(['windowsSettings','androidDevices','androidOptions','fixFirewall'].includes(id)){
+  if(working&&id!=='fixFirewall')notify('请先完成当前任务')
   else send(id)
   return true
  }
@@ -293,11 +299,13 @@ function collaborationAction(id,n,param=''){
   return true
  }
  if(id==='liveConnect'){
-  if(working||!selected||!paired(selected))return notify('请先选择一台已配对设备'),true
-  stopDiscovery();modal='';working=true;page=0;lastSource='';groupStates={}
-  task={received:false,direct:false,text:'正在连接实时协同通道…',name:'',count:1,index:1,delivered:0,peer:selected.label}
-  draw(true)
+  if(!selected||!paired(selected))return notify('请先配对设备后再开启双端实时互联'),true
+  notify('正在连接 '+selected.label+' 实时互联…')
   send('liveConnect',{...destination(selected),background})
+  return true
+ }
+ if(id==='disconnectLive'){
+  send('disconnectLive')
   return true
  }
  if(id==='remotePad'){
@@ -420,6 +428,13 @@ function collaborationAction(id,n,param=''){
 
 function collaborationEvent(m){
  switch(m.kind){
+  case 'firewall':
+   firewallOk=!!m.ok
+   return true
+  case 'presence':
+   presenceActive=!!m.active
+   if(m.pin)localPin=m.pin
+   return true
   case 'inboxPath':
    inboxPath=m.path||''
    return page===4

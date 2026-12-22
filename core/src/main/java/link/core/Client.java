@@ -14,6 +14,16 @@ public final class Client implements Closeable {
     public interface IdentitySource { Lan.Identity load() throws Exception; }
     private final ExecutorService transfers = Executors.newSingleThreadExecutor();
     private final ExecutorService discovery = Executors.newSingleThreadExecutor();
+    private final ExecutorService liveExecutor = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "AnyToss-Live");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ScheduledExecutorService presenceTimer = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "AnyToss-Probe");
+        t.setDaemon(true);
+        return t;
+    });
     private final Consumer<String> sink;
     private final IdentitySource keys;
     private final Pairings pairs;
@@ -27,9 +37,15 @@ public final class Client implements Closeable {
     private volatile Lan.Tunnel relayTunnel;
     void relayTunnel(Lan.Tunnel tunnel){relayTunnel=tunnel;}
     private volatile LiveSession activeLive;
+    private volatile Lan liveLan;
     private volatile String livePeerPin;
     private volatile FolderSync folderSync;
     private volatile String lastClipboardHash="";
+    private volatile Nearby.Presence udpPresence;
+    private volatile ScheduledFuture<?> probeTask;
+    private volatile boolean presenceDesired, presenceAdvertise = true;
+    private volatile javax.net.ssl.SSLServerSocket passiveServer;
+    private volatile Thread passiveThread;
     private final Path inbox;
     private final String label;
     private final Gson gson = new Gson();
@@ -63,8 +79,142 @@ public final class Client implements Closeable {
         try {
             List<String> hosts = Lan.interfaces();
             hosts.add("127.0.0.1");
-            event("init","hosts",hosts,"name",label,"limit",MAX_ITEMS);
+            String pin = "";
+            try { pin = keys.load().pin(); } catch (Exception ignored) {}
+            event("init","hosts",hosts,"name",label,"limit",MAX_ITEMS,"pin",pin);
         } catch (IOException e) { event("error","text","无法读取局域网地址"); }
+    }
+
+    private Collection<String> knownHosts() {
+        Set<String> hosts = new LinkedHashSet<>();
+        for (JsonElement el : pairs.list()) {
+            JsonObject o = el.getAsJsonObject();
+            if (o.has("host")) hosts.add(o.get("host").getAsString());
+        }
+        return hosts;
+    }
+
+    private void emitFound(Nearby.Peer peer) {
+        JsonObject data = new JsonObject();
+        data.addProperty("host", peer.host());
+        data.addProperty("label", peer.label());
+        data.addProperty("fingerprint", peer.fingerprint());
+        data.addProperty("online", true);
+        event("found", "peer", data);
+    }
+
+    public synchronized void enablePresence(boolean enabled, boolean advertise) {
+        presenceDesired = enabled;
+        presenceAdvertise = advertise;
+        if (!enabled) {
+            stopPresenceInternal();
+            event("presence", "active", false);
+            return;
+        }
+        discovery.submit(() -> {
+            try {
+                Lan.Identity id = keys.load();
+                synchronized (Client.this) {
+                    if (!presenceDesired) return;
+                    if (udpPresence == null) {
+                        try {
+                            udpPresence = new Nearby.Presence(id.fingerprint(), label, this::emitFound);
+                        } catch (IOException e) {
+                            event("notice", "text", "局域网自动发现端口 43822 占用或被防火墙拦截");
+                        }
+                    }
+                    if (udpPresence != null) udpPresence.setAdvertise(presenceAdvertise);
+                    if (probeTask == null || probeTask.isCancelled()) {
+                        probeTask = presenceTimer.scheduleAtFixedRate(() -> {
+                            if (presenceDesired && presenceAdvertise) {
+                                Nearby.broadcastOnce(id.fingerprint(), label, true, knownHosts());
+                            }
+                        }, 0, 5, TimeUnit.SECONDS);
+                    }
+                    if (current == null) startPassiveServer(id);
+                }
+                event("presence", "active", true, "pin", id.pin());
+            } catch (Exception e) {
+                event("notice", "text", "无法初始化本机互联监听：" + e.getMessage());
+            }
+        });
+    }
+
+    private synchronized void stopPresenceInternal() {
+        if (probeTask != null) { probeTask.cancel(true); probeTask = null; }
+        if (udpPresence != null) { udpPresence.close(); udpPresence = null; }
+        stopPassiveServer();
+    }
+
+    private synchronized void startPassiveServer(Lan.Identity id) {
+        if (passiveServer != null && !passiveServer.isClosed()) return;
+        try {
+            javax.net.ssl.SSLServerSocket srv = (javax.net.ssl.SSLServerSocket) id.context().getServerSocketFactory()
+                    .createServerSocket(Lan.PORT, 8, java.net.InetAddress.getByName("0.0.0.0"));
+            srv.setReuseAddress(true);
+            passiveServer = srv;
+            Thread t = new Thread(() -> passiveLoop(srv, id), "AnyToss-PassiveServer");
+            t.setDaemon(true);
+            passiveThread = t;
+            t.start();
+        } catch (IOException ignored) {
+            // Port may already be bound by an explicit receive() or another local instance.
+        }
+    }
+
+    private synchronized void stopPassiveServer() {
+        javax.net.ssl.SSLServerSocket srv = passiveServer;
+        passiveServer = null;
+        if (srv != null) {
+            try { srv.close(); } catch (IOException ignored) {}
+        }
+        if (passiveThread != null) {
+            passiveThread.interrupt();
+            passiveThread = null;
+        }
+    }
+
+    private void passiveLoop(javax.net.ssl.SSLServerSocket srv, Lan.Identity id) {
+        while (!srv.isClosed() && presenceDesired) {
+            javax.net.ssl.SSLSocket socket;
+            try {
+                socket = (javax.net.ssl.SSLSocket) srv.accept();
+            } catch (IOException e) {
+                if (srv.isClosed() || !presenceDesired) return;
+                continue;
+            }
+            liveExecutor.submit(() -> handlePassiveSocket(socket, id));
+        }
+    }
+
+    private void handlePassiveSocket(javax.net.ssl.SSLSocket socket, Lan.Identity id) {
+        try (Lan session = new Lan()) {
+            session.exchange(shareServer()).live((in, out, pin) -> {
+                String peer = pairs.name(pin);
+                disconnectLive();
+                liveLan = session;
+                try {
+                    runLive(in, out, pin, peer, true);
+                } finally {
+                    if (liveLan == session) liveLan = null;
+                }
+            });
+            boolean isLiveOnly = false;
+            synchronized (this) {
+                if (current == null) {
+                    remaining = 100L * 1024 * 1024;
+                    sender = null;
+                }
+            }
+            session.handleAccepted(socket, inbox, this::approve, observer, label);
+        } catch (Exception e) {
+            if (presenceDesired && !cancelled) {
+                String msg = e.getMessage();
+                if (msg != null && !msg.contains("closed") && !msg.contains("reset")) {
+                    event("notice", "text", "入站连接未完成：" + msg);
+                }
+            }
+        }
     }
 
     private volatile int scanId;
@@ -75,15 +225,26 @@ public final class Client implements Closeable {
         listener=discovery.submit(()->{
             Set<String> seen=new HashSet<>();
             try {
+                Lan.Identity id = null;
+                try { id = keys.load(); } catch (Exception ignored) {}
+                final String selfFp = id == null ? "" : id.fingerprint();
+                if (udpPresence != null) {
+                    for (int i = 0; i < 3 && token == scanId && !Thread.currentThread().isInterrupted(); i++) {
+                        if (id != null) Nearby.broadcastOnce(selfFp, label, true, knownHosts());
+                        try { Thread.sleep(1200); } catch (InterruptedException stop) { break; }
+                    }
+                    return;
+                }
+                if (id != null) {
+                    final String fp = selfFp;
+                    presenceTimer.schedule(() -> Nearby.broadcastOnce(fp, label, true, knownHosts()), 150, TimeUnit.MILLISECONDS);
+                    presenceTimer.schedule(() -> Nearby.broadcastOnce(fp, label, true, knownHosts()), 1500, TimeUnit.MILLISECONDS);
+                }
                 Nearby.listen(peer->{
-                    if(token!=scanId || seen.size()>=24 || !seen.add(peer.host())) return;
-                    JsonObject data=new JsonObject();
-                    data.addProperty("host",peer.host());
-                    data.addProperty("label",peer.label());
-                    data.addProperty("fingerprint",peer.fingerprint());
-                    event("found","peer",data);
+                    if(token!=scanId || peer.fingerprint().equals(selfFp) || seen.size()>=24 || !seen.add(peer.host())) return;
+                    emitFound(peer);
                 });
-            } catch(IOException | RuntimeException e) { event("notice","text","无法发现附近设备，请使用手动连接"); }
+            } catch(IOException | RuntimeException e) { event("notice","text","无法发现附近设备，请检查防火墙或使用扫码/手动连接"); }
             finally { if(token==scanId)event("scanned"); }
         });
     }
@@ -364,7 +525,9 @@ public final class Client implements Closeable {
         receive(host,advertise,false);
     }
     public void receive(String host, boolean advertise,boolean continuous) {
+        stopPassiveServer();
         start(session->{
+            try{
             Lan.Identity identity=keys.load();
             remaining=100L*1024*1024;
             long deadline=System.nanoTime()+TimeUnit.MINUTES.toNanos(continuous?10:2);
@@ -400,14 +563,26 @@ public final class Client implements Closeable {
                 current=next=new Lan();
             }
             }while(true);
+            }finally{
+                if(presenceDesired){
+                    try{startPassiveServer(keys.load());}catch(Exception ignored){}
+                }
+            }
         });
+    }
+
+    public synchronized void disconnectLive() {
+        LiveSession live = activeLive;
+        if (live != null) live.close();
+        Lan l = liveLan;
+        liveLan = null;
+        if (l != null) new Thread(l::close, "AnyToss live stop").start();
     }
 
     public synchronized void cancel() {
         stopScan();
         stopBeacon();
-        LiveSession live=activeLive;
-        if(live!=null)live.close();
+        disconnectLive();
         Lan session=current;
         if(session==null||cancelled)return;
         cancelled=true;
@@ -494,10 +669,22 @@ public final class Client implements Closeable {
                     }catch(IOException e){event("notice","text","操作失败 · "+e.getMessage());}
                 }
             }
-            case "liveConnect" -> start(session->{
-                String host=m.get("host").getAsString(),pin=m.get("pin").getAsString();
-                String peer=pairs.name(pin);
-                session.connectLive(host,port(m),pin,keys.load(),label,observer,(in,out,remote)->runLive(in,out,remote,peer,false));
+            case "presence" -> enablePresence(
+                    m.has("enabled")&&m.get("enabled").getAsBoolean(),
+                    !m.has("advertise")||m.get("advertise").getAsBoolean());
+            case "disconnectLive" -> disconnectLive();
+            case "liveConnect" -> liveExecutor.submit(()->{
+                disconnectLive();
+                try(Lan session=new Lan()){
+                    liveLan=session;
+                    String host=m.get("host").getAsString(),pin=m.get("pin").getAsString();
+                    String peer=pairs.name(pin);
+                    session.connectLive(host,port(m),pin,keys.load(),label,observer,(in,out,remote)->runLive(in,out,remote,peer,false));
+                }catch(Exception e){
+                    event("notice","text","实时互联失败 · "+(e.getMessage()==null?e.getClass().getSimpleName():e.getMessage()));
+                }finally{
+                    liveLan=null;
+                }
             });
             case "liveSend" -> {
                 if(m.has("data")&&m.get("data").isJsonObject())sendLive(m.getAsJsonObject("data"));
@@ -590,12 +777,15 @@ public final class Client implements Closeable {
     }
 
     @Override public void close(){
+        presenceDesired=false;
+        stopPresenceInternal();
         stopAutoSync();
-        LiveSession live=activeLive;
-        if(live!=null)live.close();
+        disconnectLive();
         cancel();
         transfers.shutdownNow();
         discovery.shutdownNow();
+        liveExecutor.shutdownNow();
+        presenceTimer.shutdownNow();
     }
 }
 

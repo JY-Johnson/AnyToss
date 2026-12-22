@@ -15,7 +15,7 @@ function save(key,value){
  catch{notify('此设备无法保存本地偏好')}
 }
 let skin=load('skin',0),scheme=load('scheme',0),peers=load('peers',[]),historyItems=load('tasks',[])
-let advertise=load('advertise',true),localIP=load('localIP',''),localName='',addresses=[]
+let advertise=load('advertise',true),localIP=load('localIP',''),localName='',localPin='',addresses=[]
 let page=0,modal='',selected=null,files=[],incoming=null,working=false,scanning=false,picking=false
 let discovered=[],task=null,invite=null,entry=null,notice='',noticeTimer,lastTheme=null,remember=false
 let manualHost='',manualPin='',lastSource='',receiveUntil=0,folderChosen=false,systemDark=null
@@ -80,6 +80,11 @@ function deviceRow(p,cmd){
 }
 function candidates(){
  const list=[...pairs,...peers.filter(p=>!paired(p))]
+ discovered.forEach(d=>{
+  const i=list.findIndex(p=>p.fingerprint===d.fingerprint)
+  if(i>=0)list[i]={...list[i],host:d.host,online:true}
+  else list.unshift({...d,online:true})
+ })
  if(selected){
   const i=list.findIndex(p=>p.fingerprint===selected.fingerprint)
   if(i<0)list.unshift(selected)
@@ -91,12 +96,13 @@ function candidates(){
 function shortcuts(){
  const items=candidates().slice(0,3)
  if(!items.length)return '<div class="panel intro">'+device(mobile?'华硕 PC':'vivo X Fold5')+
- '<div class="grow"><h3>连接第一台设备</h3>'+meta('在对方打开「收文件」，再查找附近设备。')+'</div>'+
+ '<div class="grow"><h3>正在自动发现附近设备</h3>'+meta('两端连同一 Wi-Fi 并打开随传即可自动发现，无需先点「开始接收」。')+'</div>'+
  mainBtn('near','查找','scan',working)+'</div>'
  return '<div class="device-grid">'+items.map((p,i)=>{
   const active=selected?.fingerprint===p.fingerprint
-  return btn('target:'+i,(active?'<span class="tick">'+ico('check',13)+'</span>':'')+device(p.label)+'<b>'+endpoint(p)+'</b><span class="sub">'+trustText(p)+'</span>','peer',{pressed:active,disabled:working})
- }).join('')+(items.length===3?'':btn('near','<span class="plusdisk">'+ico('plus',23)+'</span><b>附近设备</b><span class="sub">查找接收端</span>','peer add',{disabled:working}))+'</div>'
+  const online=p.online||discovered.some(d=>d.fingerprint===p.fingerprint)
+  return btn('target:'+i,(active?'<span class="tick">'+ico('check',13)+'</span>':'')+device(p.label)+'<b>'+endpoint(p)+'</b><span class="sub">'+(online?'<i class="dot"></i>':'')+trustText(p)+'</span>','peer',{pressed:active,disabled:working})
+ }).join('')+(items.length===3?'':btn('near','<span class="plusdisk">'+ico('plus',23)+'</span><b>附近设备</b><span class="sub">发现与刷新</span>','peer add',{disabled:working}))+'</div>'
 }
 function fileBox(){
  const chosen=files.length>0
@@ -148,8 +154,9 @@ function nearby(){
  return title('附近设备',secondary('home','返回'))+
  '<div class="map">'+[132,230,343,472].map(w=>'<i class="orbit" style="width:'+w+'px;height:'+w+'px"></i>').join('')+'<div class="me">'+bird(39)+'</div>'+
  found.map((p,i)=>btn('found:'+i,'<span class="orb">'+device(p.label)+'</span><span class="name">'+endpoint(p)+'</span>','node').replace('<button','<button style="left:'+[19,77,66][i]+'%;top:'+[38,25,78][i]+'%"')).join('')+
- (!found.length?'<div class="hint">'+(scanning?'正在查找接收端…':'没有发现接收中的设备')+'</div>':'')+'</div>'+
- '<div class="spread"><span class="small">两端连接同一局域网，在对方打开「收文件」。</span>'+secondary('scan',scanning?'查找中':'重新查找','scan',scanning)+'</div>'+
+ (!found.length?'<div class="hint">'+(scanning?'正在主动搜索同一 Wi-Fi 下的随传设备…':'暂未发现设备 · 请确认两端在同一 Wi-Fi 且都打开了随传')+'</div>':'')+'</div>'+
+ '<div class="spread"><span class="small">本机已自动在线 · '+esc(localIP||'未连局域网')+(localPin?' · 指纹 '+pinText(localPin):'')+'</span>'+secondary('scan',scanning?'搜索中':'重新搜索','scan',scanning)+'</div>'+
+ (!mobile&&typeof firewallOk!=='undefined'&&firewallOk===false?line('warn','Windows 防火墙尚未放行局域网端口','点击一键放行 43821 / 43822 端口，让手机能发现并连接这台电脑','fixFirewall'):'')+
  '<div class="pair-list">'+discovered.map((p,i)=>deviceRow(p,'found:'+i)).join('')+'</div>'+btn('code',ico('scan',16)+'连接码','text')+btn('manual','使用地址和指纹连接','text')
 }
 function devices(){
@@ -322,7 +329,7 @@ function stopDiscovery(){
 }
 function scan(){
  if(working)return
- discovered=[];scanning=true;page=5;send('scan')
+ scanning=true;page=5;send('scan')
 }
 function start(received,pairing=false){
  stopDiscovery();modal='';working=true;page=0;lastSource='';if(typeof groupStates!=='undefined')groupStates={}
@@ -400,6 +407,7 @@ function activate(cmd){
  draw(reset)
 }
 function record(m){
+ if(!task)task={received:true,text:'',name:'',count:1,index:1,delivered:0,peer:lastSource||''}
  const state={SAVED:'已保存',DELIVERED:'已送达',REFUSED:'已拒绝',UNCONFIRMED:'待核验',SAVED_ACK_FAILED:'已保存，回执失败'}[m.state]||'未完成'
  const ok=['SAVED','DELIVERED'].includes(m.state)
  historyItems.unshift({name:m.file||task.name||'传输',state,ok,size:m.size,hash:m.hash,received:task.received,
@@ -434,7 +442,9 @@ window.onHost=m=>{
   case 'adapters':adapters=m.hints;return
   case 'init':
    addresses=m.hosts.slice().sort((a,b)=>(adapters[a]?.rank??3)-(adapters[b]?.rank??3));localName=m.name
+   if(m.pin)localPin=m.pin
    if(!addresses.includes(localIP))localIP=addresses[0]||''
+   send('presence',{enabled:true,advertise})
    break
   case 'notice':return notify(m.text)
   case 'picking':picking=true;break
@@ -451,26 +461,33 @@ window.onHost=m=>{
   case 'verified':
    if(selected&&m.fingerprint.startsWith(selected.fingerprint))selected={...selected,fingerprint:m.fingerprint}
    break
-  case 'found':
-   if(!scanning||discovered.some(p=>p.host===m.peer.host))return
-   discovered.push(m.peer);break
+  case 'found':{
+   const idx=discovered.findIndex(p=>p.fingerprint===m.peer.fingerprint||p.host===m.peer.host)
+   const item={...m.peer,online:true}
+   if(idx>=0)discovered[idx]=item
+   else discovered.push(item)
+   if(!selected)selected=item
+   break
+  }
   case 'scanned':scanning=false;break
   case 'pairs':pairs=m.list;break
   case 'background':background=m.enabled;save('background',background);if(!background)notify('请允许通知后再启用后台传输');break
-  case 'pairCode':task.pairCode=m.code;break
+  case 'pairCode':if(!task)task={received:false,text:'正在配对',name:'',count:1,index:1,delivered:0,peer:''};task.pairCode=m.code;break
   case 'paired':
+   if(!task)task={received:true,text:'',name:'',count:1,index:1,delivered:0,peer:m.label}
    task.text='已和 '+m.label+' 配对'
    if(!task.received)selected={host:m.host,label:m.label,fingerprint:m.fingerprint,port:selected?.port}
    notify(task.text);break
   case 'sender':lastSource=(paired(m)?.label||m.label)+' · '+m.host+' · '+(paired(m)?'已配对':'未配对')+' · '+pinText(m.fingerprint);break
-  case 'ready':invite=m;receiveUntil=Date.now()+(m.wait||120000);task.name='';task.progress=null;task.text=m.continuous?'限时接收中':'等待对方连接';clearInterval(clock);clock=setInterval(countdown,1000);break
-  case 'collabOffer':case 'pairOffer':case 'offer':clearTimeout(noticeTimer);notice='';incoming=m;modal='offer';break
+  case 'ready':if(!task)task={received:true,text:'',name:'',count:1,index:1,delivered:0,peer:''};invite=m;receiveUntil=Date.now()+(m.wait||120000);task.name='';task.progress=null;task.text=m.continuous?'限时接收中':'等待对方连接';clearInterval(clock);clock=setInterval(countdown,1000);break
+  case 'collabOffer':case 'pairOffer':case 'offer':if(!task)task={received:true,text:'收到新请求',name:m.name||'',count:1,index:1,delivered:0,peer:lastSource||''};clearTimeout(noticeTimer);notice='';incoming=m;modal='offer';break
   case 'dismiss':incoming=null;if(modal==='offer')modal='';break
-  case 'item':Object.assign(task,{name:m.name,index:m.index,count:m.count,progress:null});break
+  case 'item':if(!task)task={received:true,text:'正在接收',name:'',count:1,index:1,delivered:0,peer:lastSource||''};Object.assign(task,{name:m.name,index:m.index,count:m.count,progress:null});break
   case 'status':
+   if(!task)task={received:true,text:'',name:'',count:1,index:1,delivered:0,peer:lastSource||''}
    if(invite){lastSource=m.text;invite=null;clearInterval(clock)}
    task.text=m.text;task.progress=null;break
-  case 'progress':task.progress=m;updateMeter();return
+  case 'progress':if(!task)task={received:true,text:'传输中',name:'',count:1,index:1,delivered:0,peer:lastSource||''};task.progress=m;updateMeter();return
   case 'result':record(m);break
   case 'error':
    if(!task)task={received:false}
@@ -509,7 +526,7 @@ document.addEventListener('change',e=>{
  if(e.target.id==='autoDownload'){autoDownload=e.target.checked;save('autoDownload',autoDownload)}
  if(e.target.id==='address'){localIP=e.target.value;save('localIP',localIP);draw()}
  if(e.target.id==='remember')remember=e.target.checked
- if(e.target.id==='advertise'){advertise=e.target.checked;save('advertise',advertise)}
+ if(e.target.id==='advertise'){advertise=e.target.checked;save('advertise',advertise);send('presence',{enabled:true,advertise})}
 })
 document.addEventListener('keydown',e=>{
  if(e.key==='Escape')window.appBack()
