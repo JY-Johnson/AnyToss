@@ -348,6 +348,46 @@ public class SessionTest {
         b.await("presence");
     }
 
+    @Test public void liveReconnectKeepsFolderSignalsOnTheirPairedDevice() throws Exception {
+        // A second saved peer owns the first watcher. Only Bob is connected.
+        left.close();
+        new Pairings(root.resolve("a")).add(HOST,other.fingerprint(),"平板");
+        left=new Client(()->alice,root.resolve("sent"),"手机",a::add,root.resolve("a"));
+        pair();
+        for(String cap:List.of("remoteFiles","clipboard")){
+            JsonObject grant=new JsonObject();
+            grant.addProperty("cmd","pairCapability");grant.addProperty("pin",alice.fingerprint());
+            grant.addProperty("capability",cap);grant.addProperty("enabled",true);
+            right.handle(grant,List.of());b.await("pairs");
+        }
+        right.enablePresence(true,false);b.await("presence");
+        JsonObject connect=new JsonObject();
+        connect.addProperty("cmd","liveConnect");connect.addProperty("host",HOST);
+        connect.addProperty("pin",bob.fingerprint());
+        left.handle(connect,List.of());a.await("liveConnected");b.await("liveConnected");
+        Path watched=Files.createDirectory(root.resolve("watch"));
+        left.enableAutoSync(watched,other.fingerprint());
+        Files.writeString(watched.resolve("tablet.txt"),"tablet");
+        a.await("autoSyncChanged");
+        left.enableAutoSync(watched,bob.fingerprint());
+        Files.writeString(watched.resolve("desktop.txt"),"desktop");
+        a.await("autoSyncChanged");
+        // The single writer preserves ordering, so no timeout is needed to assert absence.
+        assertEquals("desktop.txt",b.await("liveSyncSignal").getAsJsonObject("data").get("file").getAsString());
+        left.stopAutoSync();
+
+        JsonObject clip=new JsonObject();clip.addProperty("type","clipboard");clip.addProperty("text","same text");
+        left.sendLive(clip);
+        assertEquals("same text",b.await("liveClipboard").get("text").getAsString());
+        left.disconnectLive();a.await("liveDisconnected");b.await("liveDisconnected");
+        left.handle(connect,List.of());a.await("liveConnected");b.await("liveConnected");
+        left.sendLive(clip);
+        assertEquals("same text",b.await("liveClipboard").get("text").getAsString());
+        JsonObject forget=new JsonObject();forget.addProperty("cmd","unpair");forget.addProperty("pin",bob.fingerprint());
+        left.handle(forget,List.of());
+        a.await("liveDisconnected");b.await("liveDisconnected");
+    }
+
     @Test public void liveControlDenialAndDynamicCapabilitySync() throws Exception {
         pair();
         right.enablePresence(true,false);

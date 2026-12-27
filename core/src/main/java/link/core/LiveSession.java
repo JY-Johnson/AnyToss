@@ -36,8 +36,9 @@ final class LiveSession implements Closeable {
         }
     }
 
-    void run(Consumer<JsonObject> onMessage) throws IOException {
-        ScheduledFuture<?> ping = heartbeat.scheduleAtFixedRate(() -> {
+    private synchronized ScheduledFuture<?> startHeartbeat() {
+        if (closed) return null;
+        return heartbeat.scheduleAtFixedRate(() -> {
             try {
                 JsonObject m = new JsonObject();
                 m.addProperty("type", "ping");
@@ -46,6 +47,11 @@ final class LiveSession implements Closeable {
                 close();
             }
         }, 20, 20, TimeUnit.SECONDS);
+    }
+
+    void run(Consumer<JsonObject> onMessage) throws IOException {
+        ScheduledFuture<?> ping = startHeartbeat();
+        if (ping == null) return;
         try {
             long lastActivity = System.nanoTime();
             while (!closed && !Thread.currentThread().isInterrupted()) {
@@ -82,7 +88,7 @@ final class LiveSession implements Closeable {
         }
     }
 
-    @Override public void close() {
+    @Override public synchronized void close() {
         closed = true;
         heartbeat.shutdownNow();
     }
