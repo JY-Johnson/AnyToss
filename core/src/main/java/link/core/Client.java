@@ -42,8 +42,10 @@ public final class Client implements Closeable {
     private volatile Lan.Tunnel relayTunnel;
     void relayTunnel(Lan.Tunnel tunnel){relayTunnel=tunnel;}
     private volatile LiveSession activeLive;
-    private volatile Lan liveLan;
-    private volatile String livePeerPin;
+    // Switch the transport and peer together under the client lock. Only the
+    // writer thread needs to check the session identity outside that lock.
+    private Lan liveLan;
+    private String livePeerPin, livePeerName;
     private volatile long lastDeniedAt;
     private final ConcurrentHashMap<String,Long> capOfferCooldown=new ConcurrentHashMap<>();
     private volatile FolderSync folderSync;
@@ -196,17 +198,7 @@ public final class Client implements Closeable {
 
     private void handlePassiveSocket(javax.net.ssl.SSLSocket socket, Lan.Identity id) {
         try (Lan session = new Lan()) {
-            session.exchange(shareServer()).live((in, out, pin) -> {
-                String peer = pairs.name(pin);
-                disconnectLive();
-                liveLan = session;
-                try {
-                    runLive(in, out, pin, peer, true);
-                } finally {
-                    if (liveLan == session) liveLan = null;
-                }
-            });
-            boolean isLiveOnly = false;
+            session.exchange(shareServer()).live((in, out, pin) -> runLive(session,in,out,pin,true));
             synchronized (this) {
                 if (current == null) {
                     remaining = 100L * 1024 * 1024;
@@ -417,22 +409,51 @@ public final class Client implements Closeable {
         });
     }
 
-    private void runLive(DataInputStream in,DataOutputStream out,String pin,String peerName,boolean server) throws IOException {
+    private synchronized void claimLive(Lan session){
+        disconnectLive();
+        liveLan=session;
+    }
+
+    private synchronized void finishLive(Lan session){
+        if(liveLan!=session)return;
+        liveLan=null;
+        if(activeLive==null)return;
+        activeLive.close();
+        activeLive=null;
+        String pin=livePeerPin, peer=livePeerName;
+        livePeerPin=livePeerName=null;
+        event("liveDisconnected","pin",pin,"peer",peer);
+    }
+
+    private void runLive(Lan session,DataInputStream in,DataOutputStream out,String pin,boolean server) throws IOException {
+        String peerName=pairs.name(pin);
         if(server){
             out.writeByte(ACCEPT);
             out.flush();
         }
-        LiveSession live=new LiveSession(in,out);
-        activeLive=live;
-        livePeerPin=pin;
-        event("liveConnected","pin",pin,"peer",peerName,"capabilities",liveCaps(pin));
-        sendLiveCaps(pin);
         try{
-            live.run(msg->handleLiveIncoming(pin,peerName,msg));
+            LiveSession live;
+            synchronized(this){
+                pairs.name(pin); // Pairing may have been removed during connection setup.
+                if(server)claimLive(session);
+                if(liveLan!=session)return;
+                live=new LiveSession(in,out);
+                activeLive=live;
+                livePeerPin=pin;
+                livePeerName=peerName;
+                lastClipboardHash="";
+                lastDeniedAt=0;
+                capOfferCooldown.clear();
+                event("liveConnected","pin",pin,"peer",peerName,"capabilities",liveCaps(pin));
+                sendLiveCaps(pin);
+            }
+            live.run(msg->{
+                synchronized(Client.this){
+                    if(activeLive==live)handleLiveIncoming(pin,peerName,msg);
+                }
+            });
         }finally{
-            activeLive=null;
-            livePeerPin=null;
-            event("liveDisconnected","pin",pin,"peer",peerName);
+            finishLive(session);
         }
     }
 
@@ -563,8 +584,9 @@ public final class Client implements Closeable {
         }
     }
 
-    public void sendLive(JsonObject msg){
-        if(activeLive==null||msg==null)return;
+    public synchronized void sendLive(JsonObject msg){
+        LiveSession live=activeLive;
+        if(live==null||msg==null)return;
         JsonObject copy=msg.deepCopy();
         String type=copy.has("type")?copy.get("type").getAsString():"";
         if("clipboard".equals(type)&&copy.has("text")){
@@ -574,9 +596,10 @@ public final class Client implements Closeable {
             lastClipboardHash=hash;
         }
         liveWriter.execute(()->{
-            LiveSession live=activeLive;
-            if(live==null)return;
-            try{live.send(copy);}catch(IOException e){event("notice","text","实时协同发送失败");}
+            if(activeLive!=live)return;
+            try{live.send(copy);}catch(IOException e){
+                if(activeLive==live)event("notice","text","实时协同发送失败");
+            }
         });
     }
 
@@ -589,7 +612,9 @@ public final class Client implements Closeable {
             sig.addProperty("type","syncSignal");
             sig.addProperty("file",file.getFileName().toString());
             sig.addProperty("sha256",hash);
-            sendLive(sig);
+            synchronized(Client.this){
+                if(pin.equals(livePeerPin))sendLive(sig);
+            }
             event("autoSyncChanged","file",file.getFileName().toString(),"sha256",hash,"pin",pin);
         });
         event("autoSyncState","enabled",true,"path",directory.toString(),"pin",pin);
@@ -638,10 +663,8 @@ public final class Client implements Closeable {
             sender=null;
             int wait=(int)Math.max(1,TimeUnit.NANOSECONDS.toMillis(deadline-System.nanoTime()));
             try(Lan active=next){
-            active.exchange(shareServer()).live((in,out,pin)->{
-                String peer=pairs.name(pin);
-                runLive(in,out,pin,peer,true);
-            }).listen(host,Lan.PORT,identity,inbox,inv->{
+            active.exchange(shareServer()).live((in,out,pin)->runLive(active,in,out,pin,true))
+            .listen(host,Lan.PORT,identity,inbox,inv->{
                 String[] qr=null;
                 if(!host.equals("127.0.0.1")){
                     try { qr=ConnectionCode.encode(host,identity.fingerprint(),label); }
@@ -674,11 +697,10 @@ public final class Client implements Closeable {
     }
 
     public synchronized void disconnectLive() {
-        LiveSession live = activeLive;
-        if (live != null) live.close();
         Lan l = liveLan;
-        liveLan = null;
-        if (l != null) new Thread(l::close, "AnyToss live stop").start();
+        if(l==null)return;
+        finishLive(l);
+        new Thread(l::close, "AnyToss live stop").start();
     }
 
     public synchronized void cancel() {
@@ -765,8 +787,9 @@ public final class Client implements Closeable {
                             event("pairs","list",pairs.list());
                             if(activeLive!=null&&pin.equals(livePeerPin))sendLiveCaps(pin);
                         }else{
-                            pairs.change(m.get("pin").getAsString(),cmd.equals("unpair")
-                                    ?null:m.get("enabled").getAsBoolean());
+                            String pin=m.get("pin").getAsString();
+                            pairs.change(pin,cmd.equals("unpair")?null:m.get("enabled").getAsBoolean());
+                            if(cmd.equals("unpair")&&pin.equals(livePeerPin))disconnectLive();
                             event("pairs","list",pairs.list());
                         }
                     }catch(IOException e){event("notice","text","操作失败 · "+e.getMessage());}
@@ -777,16 +800,16 @@ public final class Client implements Closeable {
                     !m.has("advertise")||m.get("advertise").getAsBoolean());
             case "disconnectLive" -> disconnectLive();
             case "liveConnect" -> liveExecutor.submit(()->{
-                disconnectLive();
-                try(Lan session=new Lan()){
-                    liveLan=session;
+                Lan session=new Lan();
+                try(session){
                     String host=m.get("host").getAsString(),pin=m.get("pin").getAsString();
-                    String peer=pairs.name(pin);
-                    session.connectLive(host,port(m),pin,keys.load(),label,observer,(in,out,remote)->runLive(in,out,remote,peer,false));
+                    pairs.name(pin);
+                    claimLive(session);
+                    session.connectLive(host,port(m),pin,keys.load(),label,observer,(in,out,remote)->runLive(session,in,out,remote,false));
                 }catch(Exception e){
                     event("notice","text","实时互联失败 · "+(e.getMessage()==null?e.getClass().getSimpleName():e.getMessage()));
                 }finally{
-                    liveLan=null;
+                    finishLive(session);
                 }
             });
             case "liveSend" -> {
